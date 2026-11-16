@@ -11832,7 +11832,7 @@ var Cloud = (function () {
           if (u) {
             ls(ON, '1');
             claim().catch(function (e) { C.err = msg(e); emit(); });
-          } else { unwatch(); C.owner = false; }
+          } else { unwatch(); C.owner = false; pulled = false; sent = ''; }
           emit();
         });
       });
@@ -11868,8 +11868,32 @@ var Cloud = (function () {
       .map(function (k) { return ls(k) || ''; }).join('\u0001');
   }
   var sent = '';
+
+  /* ЗАМОК НА ОТПРАВКУ (16.11.2026).
+
+     Ник: «если я залогинюсь с нового браузера, мой профиль не
+     подтянется, А ПЕРЕЗАПИШЕТСЯ И СОТРЁТСЯ». Так и было, и слияние тут
+     ни при чём — оно честное. Дело в очерёдности: `claim()` сперва
+     занимает место («играю здесь»), и только потом `pull()` подтягивает
+     облачный профиль. А `C.owner` поднимается между этими двумя шагами —
+     и отправка раз в пять секунд считает себя вправе выгрузить в облако
+     то, что есть под рукой: пустой профиль нового браузера. Нажитое
+     затиралось ЕЩЁ ДО ТОГО, как его прочитали.
+
+     Окно тем шире, чем дольше `waitPrev` ждёт прежнее устройство, —
+     а ждёт он до четырёх секунд, если тот компьютер просто закрыли, не
+     выйдя из игры. То есть ровно в случае Ника: играл на одном ПК,
+     пришёл на другой.
+
+     Поэтому: пока облачный профиль не прочитан, отправлять нечего.
+     Замок снимает только `pull()`, и только когда ему ЕСТЬ что сказать
+     про облако: профиль прочитан или облако честно ответило, что там
+     пусто. Не ответило, не прочиталось — молчим до конца сеанса: не
+     отправить своё не страшно, затереть чужое — страшно. */
+  var pulled = false;
+
   function push() {
-    if (!C.user || !C.owner || C.kicked || C.busy) return Promise.resolve();
+    if (!C.user || !C.owner || C.kicked || C.busy || !pulled) return Promise.resolve();
     var fp = print(); C.busy = true;
     var st = Boot.stats();
     return pRef().set({ text: Boot.profileText(), t: Date.now(), games: st.games || 0, from: from() })
@@ -11882,9 +11906,17 @@ var Cloud = (function () {
     return pRef().get().then(function (snap) {
       var d = snap.data();
       if (d && d.text) {
-        try { Boot.profileLoad(d.text, true); C.got = Date.now(); }
-        catch (e) { C.err = 'облачный профиль не читается: ' + (e.message || e); }
-      } else C.got = Date.now();            // в облаке пусто — но спросили и ответ получили
+        try { Boot.profileLoad(d.text, true); C.got = Date.now(); pulled = true; }
+        catch (e) {
+          /* Облачный профиль есть, но не разобрался. Своим его НЕ
+             накрываем: пока он лежит в облаке, его ещё можно спасти
+             руками («Профиль строкой»); перезапишем — и спасать будет
+             нечего. Замок остаётся закрытым, человек видит ошибку. */
+          C.err = 'облачный профиль не читается: ' + (e.message || e);
+          emit();
+          return;
+        }
+      } else { C.got = Date.now(); pulled = true; }   // в облаке пусто — спросили и ответ получили
       emit();
       return push();
     });
@@ -11970,7 +12002,7 @@ var Cloud = (function () {
       return p.then(function () {
         if (C.owner) return sRef().update({ released: true }).catch(function () { });
       }).then(function () {
-        unwatch(); C.owner = false; C.kicked = false; unlock(); ls(ON, null); sent = '';
+        unwatch(); C.owner = false; C.kicked = false; unlock(); ls(ON, null); sent = ''; pulled = false;
         return auth.signOut();
       });
     });
@@ -12044,7 +12076,7 @@ var Boot = (function () {
     cfgV: 0                      // номер настроек: поднимается, когда меняем значение по умолчанию
   };
   var game = null, brains = [];
-  var BUILD = '06.11 14:12';        // подставляет build.py — чтобы было видно, какая версия открыта
+  var BUILD = '16.11 13:39';        // подставляет build.py — чтобы было видно, какая версия открыта
 
   function load() {
     try {
