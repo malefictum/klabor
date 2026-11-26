@@ -5776,8 +5776,58 @@ var Bots = (function () {
     // пороги торга в очках: [первый круг, второй круг, второй круг последним].
     // Подобраны сваркой вариантов друг против друга на одинаковых сдачах.
     bidQ: null,             // пороги вероятности для торга; по умолчанию из BIDQ
-    passW: null             // вес чужих пасов в оценке; 0 — не учитывать вовсе
+    passW: null,            // вес чужих пасов в оценке; 0 — не учитывать вовсе
+    peek: false             // «монстр»: видит карты напарника (только напару)
   };
+
+  /* ---------- читерский уровень: стол монстров ----------
+
+     См. klabor/ЧИТЕРСКИЙ-УРОВЕНЬ.md. Решение «монстры за этим столом или
+     нет» принимается один раз на партию и сразу для всего стола: только
+     вчетвером напару, только когда уровень ботов — катала, с долей
+     MONSTER_P. Монстры — ВСЕ боты стола; вперемешку не бывает.
+
+     Флаг нигде не лежит. Его нет ни на объекте партии (снимок партии
+     копирует все её поля — в сохранение, в сеть, хозяину на подъём), ни
+     в опциях мозга, ни в журнале. Он живёт в WeakMap, которую не
+     сериализует ничто, а при подъёме сохранённой партии выводится заново
+     из номера партии (`g.mid`) — тем же расчётом, поэтому продолженная
+     партия остаётся той же, что была.
+
+     MONSTER_P — доля монструозных столов. Крутить здесь. */
+  var MONSTER_P = 0.20, MONSTER_LVL = 3;
+  var tables = typeof WeakMap === 'function' ? new WeakMap() : null;
+  var whole = true;                    // пара целиком; false — только для контроля в t_monstry.js
+
+  function hashUnit(str) {            // FNV-1a + перемешивание murmur3: 0 <= x < 1
+    var h = 2166136261 >>> 0;
+    for (var i = 0; i < str.length; i++) { h ^= str.charCodeAt(i); h = Math.imul(h, 16777619) >>> 0; }
+    h ^= h >>> 16; h = Math.imul(h, 0x85ebca6b) >>> 0;
+    h ^= h >>> 13; h = Math.imul(h, 0xc2b2ae35) >>> 0;
+    h ^= h >>> 16;
+    return (h >>> 0) / 4294967296;
+  }
+  /** Будет ли за таким столом сидеть монстр. Чистая функция: номер партии,
+      число игроков, игра напару, уровень ботов. */
+  function monsterRoll(mid, N, pairs, level) {
+    if (N !== 4 || !pairs || +level !== MONSTER_LVL || !mid) return false;
+    return hashUnit('kl-mon|' + mid) < MONSTER_P;
+  }
+  /** Решить за стол один раз: зовётся там, где партии дали номер. */
+  function seatTable(g) {
+    if (!tables || !g) return false;
+    var on = monsterRoll(g.mid, g.N, !!(g.o && g.o.pairs), g.lvl);
+    tables.set(g, { on: on, mid: g.mid });
+    return on;
+  }
+  function isMonster(g) { var t = tables && g ? tables.get(g) : null; return !!(t && t.on); }
+  function monsterSeat(g, me) {
+    var t = tables && g ? tables.get(g) : null;
+    if (!t) return false;
+    if (whole) return t.on;
+    /* контроль: решение по месту, а не по столу — так и выходит смешанный стол */
+    return !!t.mid && g.N === 4 && g.o && g.o.pairs && hashUnit('kl-mon|' + t.mid + '|' + me) < MONSTER_P;
+  }
 
   // opt — только для замеров: {noMC:true} / {noSolve:true} отключают перебор
   function Brain(g, me, level, opt) {
@@ -6761,8 +6811,33 @@ var Bots = (function () {
     return alt || card;
   };
 
+  /* ---------- «монстр»: видит карты напарника ----------
+
+     Отдельной логики тут нет и быть не должно. У бота уже есть
+     `known[p][карта]` — «эта карта точно у такого-то»; им пользуется и
+     раздатчик миров (`dealOnce`), и оценка вероятностей. Монстру мы
+     просто отмечаем всю руку напарника как известную — дальше Монте-Карло
+     само перестаёт гадать про одну из трёх рук, а перебор начинает
+     считать точно на взятку-другую раньше.
+
+     Почему так, а не правилами «напарник держит короля — поддаю»: такие
+     правила видно за столом. Знание, спрятанное в счёте, выглядит как
+     хорошее чтение игры, а не как подглядывание.
+
+     Освежаем перед каждым ходом, а не один раз за раздачу: рука
+     напарника меняется (прикуп приходит после торга, карты уходят во
+     взятки), а `forget` чистит отметки по мере выхода карт. Восемь
+     карт — цена невелика. */
+  Brain.prototype.pin = function () {
+    var g = this.g;
+    if (!(this.opt.peek || monsterSeat(g, this.me)) || !g.o.pairs || g.N !== 4) return;
+    var mate = (this.me + 2) % 4, h = g.hands[mate] || [];
+    for (var i = 0; i < h.length; i++) this.known[mate][K.id(h[i])] = true;
+  };
+
   Brain.prototype.play = function (pend) {
     var g = this.g, legal = pend.legal, me = this.me, card;
+    this.pin();
     if (this.lvl === 1) card = this.playSimple(legal);
     else {
       card = (this.lvl >= 3 && !this.opt.noSolve) ? this.solve(legal) : null;
@@ -7111,7 +7186,8 @@ var Bots = (function () {
     return best || list[0];
   };
 
-  return { Brain: Brain, setBellaP: setBellaP, keepManella: keepManella, suitStrength: suitStrength, handValue: handValue,
+  return { Brain: Brain, MONSTER_P: MONSTER_P, monsterRoll: monsterRoll, seatTable: seatTable, isMonster: isMonster,
+    monsterWhole: function (v) { whole = v !== false; }, setBellaP: setBellaP, keepManella: keepManella, suitStrength: suitStrength, handValue: handValue,
     bidFeats: bidFeats, bidRow: bidRow, bidP: bidP, BIDP: BIDP, BIDQ: BIDQ };
 })();
 if (typeof module !== 'undefined') module.exports = Bots;
@@ -12076,7 +12152,7 @@ var Boot = (function () {
     cfgV: 0                      // номер настроек: поднимается, когда меняем значение по умолчанию
   };
   var game = null, brains = [];
-  var BUILD = '16.11 13:39';        // подставляет build.py — чтобы было видно, какая версия открыта
+  var BUILD = '26.11 15:15';        // подставляет build.py — чтобы было видно, какая версия открыта
 
   function load() {
     try {
@@ -12198,6 +12274,7 @@ var Boot = (function () {
     for (i = 0; i < game.N; i++) brains.push(new Bots.Brain(game, i, CFG.level));
     Talk.reset();
     game.mid = rtMid(false);              // номер партии — для рейтинга
+    Bots.seatTable(game);                 // монстры ли за столом — решается здесь, один раз (ЧИТЕРСКИЙ-УРОВЕНЬ.md)
     UI.setSpeed(CFG.speed);
     UI.attach(game, brains, 0);
     rtStart(game);                        // заявка: бросишь — засчитается поражением
@@ -12237,6 +12314,7 @@ var Boot = (function () {
     for (i = 0; i < N; i++)
       brains.push((i === 0 || Net.S.conns[i].conn) ? null : new Bots.Brain(game, i, CFG.level));
     game.mid = rtMid(true);
+    Bots.seatTable(game);                 // у хозяина: монстры ли за столом — один раз на партию
     UI.setSpeed(CFG.speed);
     UI.attach(game, brains, 0);
     Net.startGame(game);
@@ -13073,6 +13151,20 @@ var Boot = (function () {
      поражения), и снимается она только на итогах. Закрыл вкладку,
      ушёл в меню, не вернулся после вылета — заявка найдётся и
      засчитается поражением. */
+  /* Якорь монстра (ЧИТЕРСКИЙ-УРОВЕНЬ.md). 26.11.2026,
+     `calib_rating.js --монстры`: вчетвером напару до 501, каждая сдача
+     дуплетом (тем же зерном, пары меняются местами).
+
+       пара монстров против пары катал     151 : 93   61.9%   244 партии
+       один монстр в паре против катал     108 : 84   56.3%   192 партии
+
+     Первое даёт монстру 1664 (±2σ 1620…1712). Второе — проверка
+     случая «бот-напарник живого игрока видит его руку, а тот его нет»:
+     пара — одна единица со средним рейтингом, (1580 + x)/2, и x вышел
+     1667. Сила монстра — его собственная, что бы ни делал напарник,
+     поэтому одно число на все места, и за напарника человека тоже.
+     Три старых якоря не тронуты. */
+  var RT_MON_R = 1664;
   var RCFG = Rating.config('klabor', {
     /* ---------- замер, а не догадка ----------
 
@@ -13092,12 +13184,38 @@ var Boot = (function () {
        второго (53:47 на 113 партиях) — перебору вдвоём мало работы.
        Вчетвером и втроём разница видна. Если боты изменятся — замер
        повторить и числа переписать, на глаз их не трогать. */
-    bots: { 1: 1426, 2: 1500, 3: 1580 },
+    bots: { 1: 1426, 2: 1500, 3: 1580, 4: RT_MON_R },
+    /* Четвёртый — монстр (катала, видящий карты напарника, ЧИТЕРСКИЙ-
+       УРОВЕНЬ.md), замер выше у RT_MON_R. Пороги звёзд заданы ЯВНО и
+       равны тем, что выводились из трёх якорей (слабый, средний,
+       сильный, сильный + topGap): без этого модуль взял бы верхним
+       якорем монстра и сдвинул 4★ и 5★ всем. Проверяет t_monstry.js. */
+    stars: [1426, 1500, 1580, 1580 + 120],
     /* 80-й процентиль разницы итогового счёта в тех же партиях:
        столько — уже разгром, а не «выиграл впритык». */
     scoreMargin: 352
   });
   var RT_KEY = 'klabor-rating', RT_PEND = 'klabor-rating-pend';
+
+  /* Какой уровень передать в рейтинг за бота на месте i. За столом
+     монстров — 4, но только на итогах и в поражении: в заявке, которая
+     лежит в хранилище, остаётся обычный катала (3), иначе флаг было бы
+     видно в localStorage. Поражение восстанавливает 4 из номера партии
+     (rtMonPend) — тем же расчётом, которым стол решался. Бот-напарник
+     живого игрока — тоже 4: замер у RT_MON_R. */
+  function rtBotLvl(g, i, fin) {
+    var lv = g.lvl || CFG.level;
+    return (fin && Bots.isMonster(g)) ? 4 : lv;
+  }
+  function rtMonPend(p) {
+    if (!p || !p.seats || p.seats.length !== 4) return p;
+    var lv = null, team = true;
+    p.seats.forEach(function (s) { if (s.team == null) team = false; if (s.bot != null) lv = s.bot; });
+    if (!team || lv == null || !Bots.monsterRoll(p.id, 4, true, lv)) return p;
+    var q = JSON.parse(JSON.stringify(p));
+    q.seats.forEach(function (s) { if (s.bot != null) s.bot = 4; });
+    return q;
+  }
 
   function rtLoad() {
     var raw = null;
@@ -13140,14 +13258,14 @@ var Boot = (function () {
       if (g.o && g.o.pairs) s.team = i % 2;
       if (fin) s.score = (g.o && g.o.pairs) ? g.sideScore(g.sideOf(i)) : g.score[i];
       if (i === me) s.state = rtLoad();
-      else if (!net) s.bot = g.lvl || CFG.level;
+      else if (!net) s.bot = rtBotLvl(g, i, fin);
       else {
         var c = Net.S.host ? Net.S.conns[i] : null;
         var rt = g.stats && g.stats[i] && g.stats[i].rt;
         var live = Net.S.host ? !!(c && c.conn && !c.bot) : !!rt;
         if (live) s.state = rt || null;
         else if (rt) { s.state = rt; s.left = true; }   // человек был и не вернулся
-        else s.bot = (g.lvl || CFG.level);
+        else s.bot = rtBotLvl(g, i, fin);
       }
       out.push(s);
     }
@@ -13175,7 +13293,7 @@ var Boot = (function () {
      экране (когда человек сам нажал «выйти», он и так предупреждён). */
   function rtForfeit(p, quiet) {
     if (!p) return null;
-    var r = Rating.forfeit(RCFG, rtLoad(), p);
+    var r = Rating.forfeit(RCFG, rtLoad(), rtMonPend(p));
     rtDone = String(p.id);
     rtPendSave(null);
     if (r.skipped) return null;
@@ -13347,6 +13465,7 @@ var Boot = (function () {
     UI.setSpeed(CFG.speed);
     UI.attach(game, brains, 0);
     if (!game.mid) game.mid = rtMid(false);   // партия со старого сохранения
+    Bots.seatTable(game);                     // тот же номер — тот же стол, что был до сохранения
     rtStart(game);
     closeAll();
     UI.netEvents([]);
@@ -14601,6 +14720,8 @@ var Boot = (function () {
     game = Engine.restore(d.game);
         game.chars = d.chars || game.chars || [];
         game.faces = d.faces || game.faces || [];
+        if (!game.lvl) game.lvl = CFG.level;
+        Bots.seatTable(game);                  // поднятый стол — тот же, что был: решение из номера партии
         brains = [];
         for (var i = 0; i < game.N; i++) {
           var wasBot = i !== 0 && (!d.conns[i] || d.conns[i].bot === undefined || d.conns[i].bot);
