@@ -5771,11 +5771,20 @@ var Bots = (function () {
 
   var SOLVE_BUDGET = 90000;      // потолок узлов на один перебор концовки
   // настройки перебора; в игре берутся по умолчанию, opt нужен только для замеров
+  /* Сколько раскладов смотрят перебор (s1 — на последних двух картах, s2 —
+     в дуэли, s3 — втроём и напару) и Монте-Карло (mc1 — пока на руках 7+
+     карт, mc2 — дальше). 09.12.2026 удвоены: охота на ошибки показала,
+     что больше половины «ошибок» перебора — шум выборки, а не расчёт.
+     Дуплет удвоенных против прежних (6/10/8, 10/16): напару +9.4 ± 7.1
+     (1080 сдач), втроём +10.0 ± 4.2 (540), дуэль +13.4 ± 6.1 (240);
+     бейтов на своей игре меньше везде. Время хода: в среднем 11 → 14 мс
+     напару, худший ход 0.6 → 0.8 с. Втрое — худший ход уже ~2 с. */
   var DEF = {
-    d2: 7, d3: 5, d4: 4, mc1: 10, mc2: 16, s1: 6, s2: 10, s3: 8,
+    d2: 7, d3: 5, d4: 4, mc1: 20, mc2: 32, s1: 12, s2: 20, s3: 16,
     // пороги торга в очках: [первый круг, второй круг, второй круг последним].
     // Подобраны сваркой вариантов друг против друга на одинаковых сдачах.
     bidQ: null,             // пороги вероятности для торга; по умолчанию из BIDQ
+    bidUp: true,            // вчетвером: открытая карта уходит сдающему + место в круге (10.12.2026, +13.0 ± 5.4 на сдачу, партии 57% ± 3)
     passW: null,            // вес чужих пасов в оценке; 0 — не учитывать вовсе
     peek: false             // «монстр»: видит карты напарника (только напару)
   };
@@ -5850,6 +5859,8 @@ var Bots = (function () {
       this.notHave.push({}); this.noCombo.push(false);
     }
     this.tookTrump = -1;
+    this.sigAce = []; this.sigNoAce = [];   // сигналы напарника сбросом (readSig)
+    for (i = 0; i < g.N; i++) { this.sigAce.push({}); this.sigNoAce.push(false); }
     this.comboHint = {};            // p -> {kind, top} по заявке
     this.plan = null;               // тактика на раздачу
     this._unseen = null; this._uStamp = -1;
@@ -5938,6 +5949,7 @@ var Bots = (function () {
   };
 
   Brain.prototype.observeTrick = function (plays, lead) {
+    this.readSig(plays);
     for (var i = 0; i < plays.length; i++)
       this.noteCard(plays[i].p, plays[i].c, i > 0 ? lead : null);
   };
@@ -6101,9 +6113,77 @@ var Bots = (function () {
       if (!this.opt.noHints)
         for (var p = 0; p < this.g.N; p++)
           if (p !== this.me && this.noCombo[p] && this.g.tricks.length < 3 && hasRun3(h[p])) { bad = true; break; }
+      if (!bad && this.opt.sig && !this.sigFits(h)) bad = true;
       if (!bad) return h;
     }
     return this.dealOnce(rnd);
+  };
+
+  /* ---------- СИГНАЛЫ СБРОСОМ МЕЖДУ НАПАРНИКАМИ (10.12.2026) ----------
+
+     Книга «Парний Деберц» (ПАРНИЙ-ДЕБЕРЦ.md): когда взятку держит
+     напарник, а у тебя нет масти хода и ты не бьёшь козырем, сброс
+     говорит ему про тузы.
+       • мелкая карта (без очков) из масти X — «туз X у меня»;
+       • карта с очками (В, Д, К, 10) — «тузов вне козыря нет».
+     Сигналит `sigGuard`, читает `readSig`. Замер верности (sigcheck, 60
+     раздач): «тузов нет» верно в 46 из 49, «туз в масти X» — только в 8 из
+     35 (мелочь сбрасывают и без тузов, когда очков нет), поэтому второе
+     читается лишь опцией `sigAce`. Только вчетвером напару и только
+     опцией `sig`: живой напарник этих соглашений может не знать, поэтому
+     читать сигналы бот должен лишь у напарника-бота.
+     Прочитанное — не железо, а предпочтение: раскладчик миров (`dealOut`)
+     отбрасывает до трёх раскладов, которые сигналу противоречат, а потом
+     соглашается на любой. Сигнал бывает вынужденно ложным (сказать нечем). */
+  Brain.prototype.readSig = function (plays) {
+    var g = this.g, t = g.trump;
+    if (!this.opt.sig || g.N !== 4 || !g.o.pairs || !t || !plays || plays.length < 2) return;
+    var mate = (this.me + 2) % 4, lead = plays[0].c.s;
+    for (var i = 1; i < plays.length; i++) {
+      var x = plays[i];
+      if (x.p !== mate || x.c.s === lead || x.c.s === t) continue;
+      if (K.trickWinner(plays.slice(0, i), t) !== this.me) continue;
+      if (K.val(x.c, t) === 0) { if (this.opt.sigAce) this.sigAce[mate][x.c.s] = true; }
+      else if (x.c.r !== 'A') this.sigNoAce[mate] = true;
+    }
+  };
+  // расклад не спорит с сигналами напарника
+  Brain.prototype.sigFits = function (h) {
+    var t = this.g.trump, mate = (this.me + 2) % 4, hm = h[mate];
+    if (!hm || !t) return true;
+    var aces = {};
+    for (var i = 0; i < hm.length; i++) if (hm[i].r === 'A' && hm[i].s !== t) aces[hm[i].s] = true;
+    if (this.sigNoAce[mate]) for (var s0 in aces) return false;
+    for (var s in this.sigAce[mate]) {
+      var id = K.id({ r: 'A', s: s });
+      if (this.seen[id]) continue;
+      if (!aces[s]) return false;
+    }
+    return true;
+  };
+  Brain.prototype.sigGuard = function (card, legal) {
+    var g = this.g, t = g.trump;
+    if (!this.opt.sig || this.opt.sigNoGuard || g.N !== 4 || !g.o.pairs || !t || !card || !g.cur.length) return card;
+    var lead = g.cur[0].c.s, mate = (this.me + 2) % 4;
+    if (card.s === lead || card.s === t) return card;
+    if (K.trickWinner(g.cur, t) !== mate) return card;
+    var hand = g.hands[this.me], aceS = {}, anyAce = false, i;
+    for (i = 0; i < hand.length; i++) if (hand[i].r === 'A' && hand[i].s !== t) { aceS[hand[i].s] = true; anyAce = true; }
+    var ok = legal.filter(function (c) {
+      if (c.s === lead || c.s === t) return false;
+      return anyAce ? (aceS[c.s] && K.val(c, t) === 0) : (K.val(c, t) >= 2 && c.r !== 'A');
+    });
+    // тузы есть, а мелочи в их масти нет: хоть не врать «тузов нет» — без очков
+    if (!ok.length && anyAce) ok = legal.filter(function (c) {
+      return c.s !== lead && c.s !== t && (K.val(c, t) === 0 || c.r === 'A');
+    });
+    if (!ok.length) return card;
+    for (i = 0; i < ok.length; i++) if (K.id(ok[i]) === K.id(card)) return card;
+    if (ok.length === 1) return ok[0];
+    var c2 = null;
+    if (this.lvl >= 3 && !this.opt.noSolve) c2 = this.solve(ok);
+    if (!c2 && this.lvl >= 3 && !this.opt.noMC) c2 = this.mc(ok);
+    return c2 || ok[0];
   };
 
   Brain.prototype.dealOnce = function (rnd) {
@@ -6161,117 +6241,262 @@ var Bots = (function () {
   // до скольких карт на руках имеет смысл считать до конца
 
 
-  // max-n: каждый играет за свою сторону. Возвращает вектор очков по сторонам.
+  /* ---------- ПЕРЕБОР ПО НАСТОЯЩЕМУ ИТОГУ РАЗДАЧИ (09.12.2026) ----------
+
+     Охота на ошибки (klabor/oracle.js, ОРАКУЛ.md) показала: перебор
+     ошибался в 5–12% ходов там, где он как будто точный. Он считал только
+     очки во взятках и послед — а раздача решается не этим. Бейт — всё или
+     ничего; белла — двадцать очков ТОМУ, КТО ВОЗЬМЁТ ВЗЯТКУ; лыжи — минус
+     сто. Для такого перебора дама и король козыря были просто дешёвыми
+     козырями на 3 и 4 очка — отсюда и «белла под девятку» из отзыва
+     игроков: бот сносил карту беллы как самую дешёвую, а назвать её потом
+     было уже нельзя (раздача №2011).
+
+     Теперь лист перебора — итог как в `Engine.finishHand`: очки карт с
+     начала раздачи, послед, комбинации (кто записал; равные — по
+     последу), белла взявшему, лыжи, бейт с дележом. Висяк считаем
+     «всем ноль». Чего каждый добивается: свой итог минус лучший чужой.
+
+     Белла — отдельный выбор: держатель, кладя первую её карту, решает
+     «назвать или промолчать», и перебор видит обе ветки. Кто держатель в
+     раскладе — по картам самого расклада: чужие руки мы не подглядываем. */
+  function handCtx(g, brain) {
+    var N = g.N, side = [], i, sl = g.sideList ? g.sideList() : null;
+    var nS = g.o.pairs ? 2 : N;
+    for (i = 0; i < N; i++) side.push(brain.sideOf(i));
+    var acc = [], took = [];
+    for (i = 0; i < nS; i++) { acc.push(0); took.push(0); }
+    for (i = 0; i < N; i++) { acc[side[i]] += g.pts[i] || 0; took[side[i]] += g.taken[i] || 0; }
+    var combo = null;
+    if (g.cTie) combo = { tie: true, sa: side[g.cTie[0]], sb: side[g.cTie[1]],
+      pa: g.comboSideSum(g.cTie[0]), pb: g.comboSideSum(g.cTie[1]) };
+    else if (g.comboWinner >= 0 && g.comboPts) combo = { tie: false, s: side[g.comboWinner], p: g.comboPts };
+    var b = g.bella || {};
+    /* Счёт партии в итоге раздачи (10.12.2026, опция `matchCtx`): третий и
+       дальше бейт стоит играющим ещё −100; на висяковой раздаче играется
+       только кон — свои очки раздачи не пишутся никому. */
+    var pen3 = false, carry = null;
+    if (brain.opt.matchCtx) {
+      pen3 = ((g.beits && g.beits[g.declarer]) || 0) >= 2;
+      if (g.hangCarry && sl) {
+        carry = [];
+        for (i = 0; i < nS; i++) carry.push(0);
+        for (var k2 = 0; k2 < sl.length; k2++) carry[side[sl[k2][0]]] += g.hangCarry[k2] || 0;
+      }
+    }
+    return { nS: nS, side: side, acc: acc, took: took, decl: side[g.declarer], combo: combo, pen3: pen3, carry: carry,
+      bAnn: !!b.announced, bPlayed: b.played || 0, bAny: !!g.o.bellaAny,
+      bTaker: (b.announced && b.taker >= 0) ? side[b.taker] : -1,
+      bInCur: !!(b.announced && b.trick === (g.tricks || []).length && (g.cur || []).length),
+      bHolderKnown: b.announced ? b.holder : (b.holder === brain.me ? brain.me : -1) };
+  }
+  // держатель беллы в этом раскладе
+  function bellaHolder(ctx, hands, trump, me) {
+    if (ctx.bAnn) return ctx.bHolderKnown;
+    if (ctx.bPlayed > 0) return ctx.bHolderKnown;       // первая карта ушла молча — у чужих белла мертва
+    for (var i = 0; i < hands.length; i++) {
+      var k = false, q = false, h = hands[i];
+      for (var j = 0; j < h.length; j++) if (h[j].s === trump) { if (h[j].r === 'K') k = true; if (h[j].r === 'Q') q = true; }
+      if (k && q) return i;
+    }
+    return -1;
+  }
+  // итог раздачи по сторонам — как Engine.finishHand
+  function finalOf(st) {
+    var c = st.ctx, nS = c.nS, raw = st.pts.slice(), i;
+    if (st.lastSide >= 0) raw[st.lastSide] += K.POSLED;
+    var cb = c.combo;
+    if (cb) {
+      var cs = cb.tie ? (st.lastSide === cb.sb ? cb.sb : cb.sa) : cb.s;
+      var cp = cb.tie ? (st.lastSide === cb.sb ? cb.pb : cb.pa) : cb.p;
+      if (st.took[cs] > 0) raw[cs] += cp;
+    }
+    if (st.bAnn && st.bTaker >= 0) raw[st.bTaker] += K.BELLA;
+    for (i = 0; i < nS; i++) if (!st.took[i]) raw[i] -= K.SHTRAF;
+    var d = c.decl, best = -Infinity, bi = -1;
+    for (i = 0; i < nS; i++) if (i !== d && raw[i] > best) { best = raw[i]; bi = i; }
+    if (raw[d] === best) { for (i = 0; i < nS; i++) raw[i] = 0; return raw; }
+    if (raw[d] < best) {
+      var pot = Math.max(0, raw[d]), foes = nS - 1;
+      if (c.carry) { pot = 0; for (i = 0; i < nS; i++) { pot += c.carry[i]; raw[i] = 0; } }
+      var share = Math.floor(pot / foes);
+      for (i = 0; i < nS; i++) if (i !== d) raw[i] += share;
+      raw[bi] += pot - share * foes; raw[d] = c.pen3 ? -K.SHTRAF : 0;
+    } else if (c.carry) return c.carry.slice();
+    return raw;
+  }
+  function goalOf(res, s) {
+    var m = -Infinity;
+    for (var i = 0; i < res.length; i++) if (i !== s && res[i] > m) m = res[i];
+    return res[s] - m;
+  }
+  // разрешённые ходы с беллой: карта и, для первой карты беллы, «назвать»
+  function movesOf(st) {
+    var p = st.turn, hand = st.hands[p], out = [];
+    var legal = K.legalMoves(hand, st.cur, st.trump, p, st.side, st.freeTrakt);
+    for (var i = 0; i < legal.length; i++) {
+      var c = legal[i];
+      var bc = st.bHolder === p && c.s === st.trump && (c.r === 'Q' || c.r === 'K');
+      out.push({ c: c, say: false, bc: bc });
+      if (bc && !st.bAnn && (st.ctx.bAny ? st.bPlayed <= 1 : st.bPlayed === 0)) out.push({ c: c, say: true, bc: true });
+    }
+    return out;
+  }
+  function stepIn(st, m) {
+    var p = st.turn, hand = st.hands[p], idx = hand.indexOf(m.c);
+    hand.splice(idx, 1);
+    var sv = { idx: idx, turn: p, bAnn: st.bAnn, bPlayed: st.bPlayed, bInCur: st.bInCur, bTaker: st.bTaker,
+      lastSide: st.lastSide, cur: null, w: -1, got: 0 };
+    if (m.bc) { st.bPlayed++; if (m.say) { st.bAnn = true; st.bInCur = true; } }
+    st.cur.push({ p: p, c: m.c });
+    if (st.cur.length === st.N) {
+      var w = K.trickWinner(st.cur, st.trump), sw = st.side[w], got = K.trickPoints(st.cur, st.trump);
+      st.pts[sw] += got; st.took[sw]++;
+      if (st.bInCur) { st.bTaker = sw; st.bInCur = false; }
+      st.lastSide = sw; sv.cur = st.cur; sv.w = sw; sv.got = got; st.cur = []; st.turn = w;
+    } else st.turn = (p + 1) % st.N;
+    return sv;
+  }
+  function stepOut(st, m, sv) {
+    if (sv.cur) { st.cur = sv.cur; st.pts[sv.w] -= sv.got; st.took[sv.w]--; }
+    st.cur.pop(); st.turn = sv.turn;
+    st.bAnn = sv.bAnn; st.bPlayed = sv.bPlayed; st.bInCur = sv.bInCur; st.bTaker = sv.bTaker; st.lastSide = sv.lastSide;
+    st.hands[sv.turn].splice(sv.idx, 0, m.c);
+  }
+  // позиция перебора из партии и одного расклада
+  function solveState(g, ctx, hands, me) {
+    var st = {
+      N: g.N, trump: g.trump, side: ctx.side, freeTrakt: g.o.freeTrakt, turn: me, nodes: 0, over: false, ctx: ctx,
+      hands: hands.map(function (h) { return h.slice(); }),
+      cur: g.cur.map(function (x) { return { p: x.p, c: x.c }; }),
+      pts: ctx.acc.slice(), took: ctx.took.slice(), lastSide: -1,
+      bAnn: ctx.bAnn, bPlayed: ctx.bPlayed, bInCur: ctx.bInCur, bTaker: ctx.bTaker, bHolder: -1
+    };
+    st.bHolder = bellaHolder(ctx, st.hands, g.trump, me);
+    return st;
+  }
+
+  /* ---------- две стороны: альфа-бета с таблицей позиций (09.12.2026) ----------
+
+     Напару и в дуэли сторон две, и «наши минус чужие» — игра с нулевой
+     суммой: вместо полного max-n можно резать отсечениями и не считать
+     одну позицию дважды. Так перебор дотягивается до пятой с конца карты
+     напару, где раньше решало Монте-Карло (охота на ошибки: там терялось
+     6.7 очка на раздачу из 5.8 всей потери концовки). Ответ тот же, что
+     у max-n, — сверено в oracle.js до очка.
+
+     ВЫКЛЮЧЕНО по умолчанию (опция `ab: true`). Замер 09.12.2026: перебор с
+     пятой с конца напару (`d4: 5`) против нынешнего — −0.1 ± 5.5 на 360
+     сдачах, а худший ход вырос до 3 с. Оракул переоценил потери Монте-
+     Карло: его «честная» мерка — тот же перебор по раскладам с открытой
+     игрой дальше, и расхождение с ним ещё не ошибка. Сама альфа-бета на
+     четырёх картах отдельно не промерена — поэтому не в бою. */
+  function keyAB(st) {
+    var k = st.turn + '|', i, j, h, ids;
+    for (i = 0; i < st.hands.length; i++) {
+      h = st.hands[i]; ids = [];
+      for (j = 0; j < h.length; j++) ids.push(K.id(h[j]));
+      k += ids.sort().join(',') + ';';
+    }
+    for (i = 0; i < st.cur.length; i++) k += st.cur[i].p + K.id(st.cur[i].c) + ',';
+    return k + '|' + st.pts[0] + ',' + st.pts[1] + '|' + (st.took[0] > 0 ? 1 : 0) + (st.took[1] > 0 ? 1 : 0) +
+      '|' + (st.bAnn ? 1 : 0) + st.bPlayed + (st.bInCur ? 1 : 0) + st.bTaker;
+  }
+  function searchAB(st, alpha, beta, root) {
+    st.nodes++;
+    if (st.nodes > SOLVE_BUDGET) { st.over = true; return 0; }
+    if (!st.hands[st.turn].length && !st.cur.length) { var f = finalOf(st); return f[root] - f[1 - root]; }
+    var key = keyAB(st), e = st.tt[key], a0 = alpha;
+    if (e) {
+      if (e.f === 0) return e.v;
+      if (e.f === 1 && e.v > alpha) alpha = e.v; else if (e.f === 2 && e.v < beta) beta = e.v;
+      if (alpha >= beta) return e.v;
+    }
+    var maxi = st.side[st.turn] === root, ms = movesOf(st), t = st.trump;
+    ms.sort(function (x, y) { return K.val(y.c, t) - K.val(x.c, t); });
+    var best = maxi ? -Infinity : Infinity;
+    for (var m = 0; m < ms.length; m++) {
+      var sv = stepIn(st, ms[m]);
+      var v = searchAB(st, alpha, beta, root);
+      stepOut(st, ms[m], sv);
+      if (st.over) return 0;
+      if (maxi) { if (v > best) best = v; if (best > alpha) alpha = best; }
+      else { if (v < best) best = v; if (best < beta) beta = best; }
+      if (alpha >= beta) break;
+    }
+    st.tt[key] = { v: best, f: best <= a0 ? 2 : (best >= beta ? 1 : 0) };
+    return best;
+  }
+
+  // max-n: каждый играет за свою сторону. Возвращает итог раздачи по сторонам.
   function search(st) {
     st.nodes++;
-    if (st.nodes > SOLVE_BUDGET) { st.over = true; return st.pts.slice(); }
-    var N = st.N, hand = st.hands[st.turn];
-    if (!hand.length && !st.cur.length) return st.pts.slice();
+    if (st.nodes > SOLVE_BUDGET) { st.over = true; return finalOf(st); }
+    if (!st.hands[st.turn].length && !st.cur.length) return finalOf(st);
 
     /* Место и раскладку по сторонам передаём обязательно: в парной игре
        напарника перебивать не обязан, и перебор должен видеть ровно те
        же ходы, что стол. Иначе решатель считает партию по своим
        правилам и советует то, чего движок не примет. */
-    var legal = K.legalMoves(hand, st.cur, st.trump, st.turn, st.side, st.freeTrakt);
-    // одинаковые по силе карты подряд перебирать незачем
-    var seenKey = {}, moves = [];
-    for (var i = 0; i < legal.length; i++) {
-      var c = legal[i], key = c.s + '|' + K.ord(c, st.trump) + '|' + K.val(c, st.trump);
-      if (seenKey[key]) continue; seenKey[key] = 1; moves.push(c);
-    }
-
-    var best = null, bestVal = -Infinity, mySide = st.side[st.turn];
+    var moves = movesOf(st), best = null, bestVal = -Infinity, mySide = st.side[st.turn];
     for (var m = 0; m < moves.length; m++) {
-      var card = moves[m], idx = hand.indexOf(card);
-      hand.splice(idx, 1);
-      st.cur.push({ p: st.turn, c: card });
-      var res, savedTurn = st.turn, savedCur = null;
-
-      if (st.cur.length === N) {
-        var w = K.trickWinner(st.cur, st.trump);
-        var got = K.trickPoints(st.cur, st.trump);
-        var lastOne = !st.hands[w].length;
-        st.pts[st.side[w]] += got + (lastOne ? K.POSLED : 0);
-        savedCur = st.cur; st.cur = [];
-        st.turn = w;
-        res = search(st);
-        st.cur = savedCur;
-        st.pts[st.side[w]] -= got + (lastOne ? K.POSLED : 0);
-      } else {
-        st.turn = (st.turn + 1) % N;
-        res = search(st);
-      }
-      st.turn = savedTurn;
-      st.cur.pop();
-      hand.splice(idx, 0, card);
-
-      var v = res[mySide] * 2 - Math.max.apply(null, res.filter(function (x, k) { return k !== mySide; }));
-      if (v > bestVal) { bestVal = v; best = res; st.bestCard = card; }
+      var sv = stepIn(st, moves[m]);
+      var res = search(st);
+      stepOut(st, moves[m], sv);
+      var v = goalOf(res, mySide);
+      if (v > bestVal) { bestVal = v; best = res; }
       if (st.over) break;
     }
-    return best || st.pts.slice();
+    return best || finalOf(st);
   }
 
   Brain.prototype.solve = function (legal) {
-    var g = this.g, N = g.N, me = this.me, self = this;
+    var g = this.g, N = g.N, me = this.me;
+    this.solveSay = null;
     if (this.lvl < 3) return null;
     var depth = N === 2 ? this.opt.d2 : (N === 3 ? this.opt.d3 : this.opt.d4);
     if (g.hands[me].length > depth) return null;
 
-    var side = [], nSides = g.o.pairs ? 2 : N, i;
-    for (i = 0; i < N; i++) side.push(this.sideOf(i));
-    var mySide = side[me];
-
+    var ctx = handCtx(g, this), mySide = ctx.side[me];
     var rnd = this.newRnd();
     var samples = g.hands[me].length <= 2 ? this.opt.s1 : (N === 2 ? this.opt.s2 : this.opt.s3);
-    var score = {}, cnt = 0;
-    legal.forEach(function (c) { score[K.id(c)] = 0; });
+    var score = {}, cnt = 0, i;
+    var keyOf = function (m) { return K.id(m.c) + (m.say ? '+' : ''); };
 
     for (var s = 0; s < samples; s++) {
       var hands = this.dealOut(rnd);
       if (!hands) continue;
-      var okAll = true;
-      for (i = 0; i < legal.length; i++) {
-        var card = legal[i];
-        var st = {
-          N: N, trump: g.trump, side: side, freeTrakt: g.o.freeTrakt, turn: me, nodes: 0, over: false,
-          hands: hands.map(function (h) { return h.slice(); }),
-          cur: g.cur.map(function (x) { return { p: x.p, c: x.c }; }),
-          pts: []
-        };
-        for (var k = 0; k < nSides; k++) st.pts.push(0);
-        var h = st.hands[me], idx = -1;
-        for (k = 0; k < h.length; k++) if (K.id(h[k]) === K.id(card)) { idx = k; break; }
-        if (idx < 0) { okAll = false; break; }
-        h.splice(idx, 1);
-        st.cur.push({ p: me, c: card });
-        var res;
-        if (st.cur.length === N) {
-          var w = K.trickWinner(st.cur, st.trump);
-          var got = K.trickPoints(st.cur, st.trump);
-          var lastOne = !st.hands[w].length;
-          st.pts[side[w]] += got + (lastOne ? K.POSLED : 0);
-          st.cur = []; st.turn = w;
-          res = search(st);
-        } else {
-          st.turn = (me + 1) % N;
-          res = search(st);
-        }
+      var st = solveState(g, ctx, hands, me);
+      var ms = movesOf(st), okAll = true, two = ctx.nS === 2 && !!this.opt.ab;
+      st.tt = {};                                         // таблица позиций — одна на расклад
+      for (i = 0; i < ms.length; i++) {
+        st.nodes = 0; st.over = false;
+        var sv = stepIn(st, ms[i]), val;
+        if (two) val = searchAB(st, -Infinity, Infinity, mySide);
+        else val = goalOf(search(st), mySide);
+        stepOut(st, ms[i], sv);
         if (st.over) { okAll = false; break; }          // не уложились в бюджет — считаем по-простому
-        var v = res[mySide] * 2 - Math.max.apply(null, res.filter(function (x, q) { return q !== mySide; }));
-        score[K.id(card)] += v;
+        var k = keyOf(ms[i]);
+        score[k] = (score[k] || 0) + val;
       }
       if (!okAll) return null;
       cnt++;
     }
     if (!cnt) return null;
 
-    var best = legal[0], bv = -Infinity;
-    legal.forEach(function (c) {
-      var v = score[K.id(c)] / cnt;
-      if (v > bv) { bv = v; best = c; }
-    });
-    return best;
+    var best = null, bv = -Infinity;
+    for (var key in score) {
+      var v = score[key] / cnt;
+      if (v > bv) { bv = v; best = key; }
+    }
+    if (!best) return null;
+    var id = best.replace('+', ''), card = null;
+    for (i = 0; i < legal.length; i++) if (K.id(legal[i]) === id) card = legal[i];
+    if (!card) return null;
+    /* Карта беллы: перебор сам решил, называть ли. Решение отдаём в play(),
+       иначе wantBella перерешит его по своему правилу. */
+    if (score[id + '+'] != null || /\+$/.test(best)) this.solveSay = { id: id, say: /\+$/.test(best) };
+    return card;
   };
 
 
@@ -6436,6 +6661,27 @@ var Bots = (function () {
     return st.pts;
   }
 
+  /* Доигровка с подсчётом настоящего итога (09.12.2026): те же ходы
+     quickMove, но в конце — итог раздачи как в переборе (бейт, лыжи,
+     белла, если уже названа), а не голые очки. Включается опцией
+     `mcFinal`; замер — ниже, у Brain.mc. */
+  function rolloutFinal(st) {
+    var guard = 0;
+    while (guard++ < 64) {
+      if (!st.hands[st.turn].length && !st.cur.length) break;
+      var c = quickMove(st), hand = st.hands[st.turn], idx = hand.indexOf(c);
+      hand.splice(idx, 1);
+      st.cur.push({ p: st.turn, c: c });
+      if (st.cur.length === st.N) {
+        var w = K.trickWinner(st.cur, st.trump), sw = st.side[w];
+        st.pts[sw] += K.trickPoints(st.cur, st.trump); st.took[sw]++;
+        if (st.bInCur) { st.bTaker = sw; st.bInCur = false; }
+        st.lastSide = sw; st.cur = []; st.turn = w;
+      } else st.turn = (st.turn + 1) % st.N;
+    }
+    return finalOf(st);
+  }
+
   // середина раздачи: раскладываем невидимые карты несколькими вариантами
   // и смотрим, какой ход в среднем выгоднее. Это и есть «продумать до конца».
   Brain.prototype.mc = function (legal) {
@@ -6449,12 +6695,29 @@ var Bots = (function () {
     var score = {}, cnt = 0;
     legal.forEach(function (c) { score[K.id(c)] = 0; });
 
+    var FIN = !!this.opt.mcFinal, ctx = FIN ? handCtx(g, this) : null;
     for (var sIdx = 0; sIdx < samples; sIdx++) {
       var hands = this.dealOut(rndMC);
       if (!hands) continue;
       cnt++;
       for (i = 0; i < legal.length; i++) {
         var card = legal[i];
+        if (FIN) {
+          var sf = solveState(g, ctx, hands, me), hf = sf.hands[me], fi = -1;
+          for (var q2 = 0; q2 < hf.length; q2++) if (K.id(hf[q2]) === K.id(card)) { fi = q2; break; }
+          if (fi < 0) continue;
+          sf.decl = g.declarer;
+          hf.splice(fi, 1);
+          sf.cur.push({ p: me, c: card });
+          if (sf.cur.length === N) {
+            var wf = K.trickWinner(sf.cur, sf.trump), swf = side[wf];
+            sf.pts[swf] += K.trickPoints(sf.cur, sf.trump); sf.took[swf]++;
+            if (sf.bInCur) { sf.bTaker = swf; sf.bInCur = false; }
+            sf.lastSide = swf; sf.cur = []; sf.turn = wf;
+          } else sf.turn = (me + 1) % N;
+          score[K.id(card)] += goalOf(rolloutFinal(sf), mySide);
+          continue;
+        }
         var st = {
           N: N, trump: g.trump, side: side, freeTrakt: g.o.freeTrakt, turn: me, decl: g.declarer,
           hands: hands.map(function (h) { return h.slice(); }),
@@ -6522,6 +6785,10 @@ var Bots = (function () {
      Напару вполовину: пас напарника и правда роняет шансы, но отдать раздачу
      сопернику там дороже, чем сыграть свою сомнительную. Проверено дуплетом. */
   var BIDC = { 2: 1, 3: 1, 4: 0.5 };
+  // поправки к логиту торга вчетвером (опция bidUp): открытая карта × кому она уйдёт; место в круге 1 и 2
+  var BID_UP = { foe: { J: -0.98, '9': -0.27, A: -0.25, '10': -0.25 },
+    mate: { J: 0.84, '9': 0.23, A: 0.19, '10': 0.19 }, self: { J: 1.02, '9': 0.49, A: 0.30, '10': 0.30 } };
+  var BID_R1S = [-0.14, -0.07, -0.09, 0], BID_R2S = [-0.64, -1.07, -0.24, 0];
 
   var BIDW = {
     2: [-38.83, 9.77, 31.78, 18.82, 12.05, 8.93, 3.91, 13.48, 8.25, 10.91, 18.32, 56.67, 1.87],
@@ -6698,9 +6965,40 @@ var Bots = (function () {
     var ctx = { foe: foe, mate: mate, round1: pend.round === 1,
       w: (this.opt.passW != null) ? this.opt.passW : (BIDC[N] != null ? BIDC[N] : 1) };
 
+    /* Открытая карта и место (опция `bidUp`, 10.12.2026; анализ торга —
+       _анализ_торга/ОТЧЁТ.md). Вчетвером открытая карта уходит СДАЮЩЕМУ, а
+       модель bidP этого не знает: при открытом козырном валете она обещает
+       ~0.48 без бейта, а на деле 0.20, если сдаёт соперник, и 0.71–0.76,
+       если сдаёт напарник или ты сам. Во втором круге модель переоценивает
+       руку активного и рятувальника на 0.10–0.17 (берёт лучшую из трёх
+       мастей, а пасы только прибавляют). Поправки — к логиту, по журналу
+       4213 решений торга с контрфактом. */
+    var UPF = this.opt.bidUp && g.o.pairs && N === 4 && g.upCard;
+    var seat = g.bidSeat, rel = seat === 3 ? 'self' : seat === 1 ? 'mate' : 'foe';
     function P(s) {
       var p = bidP(h, s, N, ctx);
-      return p == null ? 0 : p;
+      if (p == null) return 0;
+      if (UPF) {
+        var z = Math.log(Math.min(Math.max(p, 1e-4), 1 - 1e-4) / (1 - Math.min(Math.max(p, 1e-4), 1 - 1e-4)));
+        if (pend.round === 1) z += BID_R1S[seat] + (BID_UP[rel][g.upCard.r] || 0);
+        else z += BID_R2S[seat];
+        p = 1 / (1 + Math.exp(-z));
+      }
+      return p;
+    }
+    if (UPF && !this.opt.bidQ) {
+      Q = [rel === 'foe' ? 0.75 : 0.70, rel === 'foe' ? 0.80 : 0.65, Q[2]];
+      if (this.lvl <= 2) Q = Q.map(function (x) { return x - 0.06; });
+    }
+    /* Торг по счёту партии (книга, опция `bidScore`): запас 300+ — играть
+       смелее («не пущу зіграти»), два своих бейта — осторожнее, оба у
+       финиша (800+) — рисковать. */
+    if (this.opt.bidScore && g.sideScore && g.o.pairs) {
+      var ms = this.sideOf(this.me), us = g.sideScore(ms), th = g.sideScore(1 - ms), dq = 0;
+      if (us - th >= 300) dq -= 0.05;
+      if (g.sideBeits(ms) >= 2) dq += 0.05;
+      if (us >= 800 && th >= 800) dq -= 0.05;
+      if (dq) Q = Q.map(function (x) { return x + dq; });
     }
 
     if (pend.round === 1) {
@@ -6787,12 +7085,41 @@ var Bots = (function () {
      часто обязана лечь по правилам.
 
      Для замеров правило выключается: `Bots.keepManella(false)`. */
+  /* ---------- bellaGuard: белла не ломается молча (09.12.2026) ----------
+
+     Отзыв игроков: «на козырную девятку, когда валет уже вышел, бот
+     кидает беллу». Охота на ошибки (oracle.js) нашла причину: карту
+     выбирают Монте-Карло и правила, для которых дама и король козыря —
+     дешёвые козыри на 3 и 4 очка; назвать беллу решает потом
+     `wantBella`, и если «нет» — карта ушла, двадцатки нет ни у кого.
+
+     Правило: если выбранная карта — первая карта ЖИВОЙ беллы, называть
+     её мы не собираемся, а другая разрешённая карта есть, — выбираем
+     заново среди остальных тем же способом. Перебор, который беллу
+     видит и сам решил промолчать (`solveSay`), не трогаем: это его
+     расчёт, а не недосмотр. Выключатель для замеров — keepBella(false). */
+  var KEEP_BELLA = true;
+  function keepBella(v) { KEEP_BELLA = (v !== false); }
+  Brain.prototype.bellaGuard = function (card, legal) {
+    var g = this.g, t = g.trump;
+    if (!KEEP_BELLA || this.opt.noBella || !t || !card || !g.bellaOffer || !g.bellaOffer(this.me, card)) return card;
+    if (this.solveSay && this.solveSay.id === K.id(card)) return card;       // перебор решил сам
+    if (this.wantBella(card)) return card;                                   // назовём — белла не пропадёт
+    var alt = legal.filter(function (c) { return !(c.s === t && (c.r === 'K' || c.r === 'Q')); });
+    if (!alt.length) return card;                                            // выбора нет
+    var c2 = null;
+    if (this.lvl >= 3 && !this.opt.noSolve) c2 = this.solve(alt);
+    if (!c2 && this.lvl >= 3 && !this.opt.noMC) c2 = this.mc(alt);
+    if (!c2) c2 = (g.cur.length === 0) ? this.lead(alt) : this.follow(alt);
+    return c2 || card;
+  };
+
   var KEEP_MANELLA = true;
   function keepManella(v) { KEEP_MANELLA = (v !== false); }
 
   Brain.prototype.manellaGuard = function (card, legal) {
     var g = this.g, t = g.trump;
-    if (!KEEP_MANELLA || !t || !card) return card;
+    if (!KEEP_MANELLA || this.opt.noManella || !t || !card) return card;
     if (g.cur.length) return card;                       // это ответ, а не заход
     if (!(card.s === t && card.r === '9')) return card;
     if (legal.length < 2) return card;
@@ -6838,15 +7165,21 @@ var Bots = (function () {
   Brain.prototype.play = function (pend) {
     var g = this.g, legal = pend.legal, me = this.me, card;
     this.pin();
+    this.readSig(g.cur);
+    this.solveSay = null;
     if (this.lvl === 1) card = this.playSimple(legal);
     else {
       card = (this.lvl >= 3 && !this.opt.noSolve) ? this.solve(legal) : null;
       if (!card && this.lvl >= 3 && !this.opt.noMC) card = this.mc(legal);
       if (!card) card = (g.cur.length === 0) ? this.lead(legal) : this.follow(legal);
       card = this.manellaGuard(card, legal);
+      if (this.lvl >= 3) card = this.sigGuard(card, legal);
+      if (this.lvl >= 3) card = this.bellaGuard(card, legal);
     }
     var bella = false;
-    if (g.bellaOffer(me, card)) bella = this.wantBella(card);
+    if (g.bellaOffer(me, card))
+      bella = (this.solveSay && this.solveSay.id === K.id(card)) ? this.solveSay.say : this.wantBella(card);
+    this.solveSay = null;
     return { card: card, bella: bella };
   };
 
@@ -7186,7 +7519,9 @@ var Bots = (function () {
     return best || list[0];
   };
 
-  return { Brain: Brain, MONSTER_P: MONSTER_P, monsterRoll: monsterRoll, seatTable: seatTable, isMonster: isMonster,
+  // только для замеров: поменять настройки по умолчанию всем ботам разом
+  function setDef(o) { for (var k in o) DEF[k] = o[k]; }
+  return { Brain: Brain, keepBella: keepBella, setDef: setDef, MONSTER_P: MONSTER_P, monsterRoll: monsterRoll, seatTable: seatTable, isMonster: isMonster,
     monsterWhole: function (v) { whole = v !== false; }, setBellaP: setBellaP, keepManella: keepManella, suitStrength: suitStrength, handValue: handValue,
     bidFeats: bidFeats, bidRow: bidRow, bidP: bidP, BIDP: BIDP, BIDQ: BIDQ };
 })();
@@ -12170,7 +12505,7 @@ var Boot = (function () {
     cfgV: 0                      // номер настроек: поднимается, когда меняем значение по умолчанию
   };
   var game = null, brains = [];
-  var BUILD = '01.12 17:30';        // подставляет build.py — чтобы было видно, какая версия открыта
+  var BUILD = '10.12 10:56';        // подставляет build.py — чтобы было видно, какая версия открыта
 
   function load() {
     try {
