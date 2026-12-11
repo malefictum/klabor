@@ -664,6 +664,10 @@ h4.hd:first-child{margin-top:0}
 .shtog .btn{flex:1;min-height:44px}
 .shtog .btn.on{background:rgba(216,178,106,.22);border-color:var(--gold);color:var(--gold)}
 .shbtns .btn{min-height:48px}
+.btn.shgrp{text-align:left;font-weight:700}
+.btn.shmon{margin-left:14px;font-weight:600}
+.btn.shitem{text-align:left;font-weight:500;min-height:44px;margin-left:28px}
+.btn.shitem .shd{color:var(--gold);margin-right:8px;font-weight:700}
 .btn{
   padding:10px 16px;border-radius:9px;border:1px solid var(--line);background:rgba(255,255,255,.06);
   font-size:14px;font-weight:600;transition:.13s
@@ -7776,6 +7780,9 @@ var Net = (function () {
       /* Рейтинг: номер партии (по нему гость опознаёт свою заявку) и
          готовый расчёт хозяина на итогах. См. платформа/09-РЕЙТИНГ.md. */
       mid: g.mid || null, rating: g.rating || null,
+      /* Для «Записанных партий» у гостя: напару ли, до скольких, был ли бот. */
+      oPairs: !!(g.o && g.o.pairs), oTarget: (g.o && g.o.target) || null, botEver: !!g.botEver,
+      winSide: (g.winSide != null ? g.winSide : null),
       /* Кто НАЗВАЛ комбинацию — гостю тоже нужно: у него в панели эта
          строка была вечным прочерком до самой развязки спора. */
       cDecl: (g.cDecl || []).slice(),
@@ -8227,7 +8234,7 @@ var Net = (function () {
       if (g) g.names[seat] = S.conns[seat].name;
       send(conn, {
         t: 'welcome', seat: seat, key: S.conns[seat].key, code: S.code,
-        cfg: { N: S.cfg.N, o: S.cfg.o, names: names() }, started: !!S.ready
+        cfg: { N: S.cfg.N, o: S.cfg.o, names: names(), kind: S.cfg.kind || null, sheetId: S.cfg.sheetId || null }, started: !!S.ready
       });
       lobbyPush(); awayPush(); onState && onState();
       if (S.ready && g) { S.conns[seat].sent = 0; broadcast(g); }
@@ -8339,6 +8346,15 @@ var Net = (function () {
     var list = S.conns.map(function (c, i) { return { seat: i, name: c.name, online: !!c.conn || i === 0, bot: c.bot, face: c.face }; });
     for (var i = 1; i < S.conns.length; i++) send(S.conns[i].conn, { t: 'lobby', players: list, code: S.code });
     if (UI && UI.lobbyRefresh) UI.lobbyRefresh(list);
+    if (S.sheet) sheetOut(S.sheet);                  // кто сел за стол записи — сразу получает запись
+  }
+  /* Стол записи живой партии (11.12.2026): хозяин ведёт счёт, гости сидят
+     на своих местах и получают запись целиком после каждой правки. */
+  function sheetOut(sheet) {
+    if (!S.host) return;
+    S.sheet = sheet;
+    var seats = S.conns.map(function (c, i) { return { seat: i, name: c.name || '', online: !!c.conn || i === 0 }; });
+    toGuests({ t: 'sheet', sheet: sheet, seats: seats });
   }
 
   /* ---------- гость ---------- */
@@ -8481,6 +8497,7 @@ var Net = (function () {
       if (UI && UI.toast) UI.toast('Вы снова за столом');
       return;
     }
+    if (m.t === 'sheet') { if (window.Boot && Boot.sheetIn) Boot.sheetIn(m.sheet, S.seat, m.seats); return; }
     if (m.t === 'lobby') { S.lobby = m.players; if (UI && UI.lobbyRefresh) UI.lobbyRefresh(m.players); return; }
     if (m.t === 'away') {                            // стол ждёт вылетевшего — и мы ждём вместе с ним
       S.away = m.list || [];
@@ -8753,6 +8770,7 @@ var Net = (function () {
   }
 
   function leave() {
+    S.sheet = null;                                  // стол записи живой партии больше не наш
     /* ---------- сначала забываем стол, потом рвём провод ----------
 
        Порядок тут не косметика. `peer.destroy()` закрывает наши
@@ -8819,7 +8837,7 @@ var Net = (function () {
     closeTable: closeTable, postpone: postpone, holdHumans: holdHumans, doneHere: doneHere, doneList: doneList,
     savedBack: savedBack, dropBack: dropBack,
     hostGone: function () { return !!S.lost && (S.hostMiss || 0) >= 3; },
-    chat: chat,
+    chat: chat, sheetOut: sheetOut,
     loadPeer: loadPeer, PREFIX: PREFIX, send: send,
     names: names, lobbyPush: lobbyPush, swapSeats: swapSeats, kick: kick, lobbyList: function () { return S.lobby || []; }, NetGame: NetGame, rndKey: rndKey, LS: LS
   };
@@ -12020,6 +12038,7 @@ var UI = (function () {
   function netFillBot(seat) {
     if (!brains) return;
     brains[seat] = new Bots.Brain(g, seat, Boot.CFG.level);
+    g.botEver = true;                       // вылетевшего заменил бот — партия уже не «все живые»
     if (!pumping && g.pending && g.pending.p === seat) ready();
   }
 
@@ -12226,7 +12245,7 @@ var GLOG = (function () {
        в ту же партию, а не заводим вторую. */
     if (cur && g.mid && cur.mid === g.mid) return;
     var o = g.o || {};
-    cur = { at: new Date().toISOString(), N: g.N, pairs: !!o.pairs, target: o.target || null, mid: g.mid || null,
+    cur = { at: new Date().toISOString(), N: g.N, pairs: !!(o.pairs || g.oPairs), target: o.target || g.oTarget || null, mid: g.mid || null,
       net: netOn(), me: me, names: (g.names || []).slice(), hands: [] };
     games.push(cur);
   }
@@ -12284,7 +12303,14 @@ var GLOG = (function () {
           hand.score = e.score;
         }
         if (g.over) cur.over = true;
-        store(); break;
+        store();
+        /* Сетевая партия, где за столом не было ни одного бота, — сама
+           ложится в «Записанные партии» каждому участнику (Ник, 11.12.2026). */
+        if (g.over && cur.net && !g.botEver && !cur.auto) {
+          cur.auto = true; store();
+          try { if (typeof Boot !== 'undefined' && Boot.autoSheet) Boot.autoSheet(cur, g); } catch (e2) { }
+        }
+        break;
     }
   }
 
@@ -12681,7 +12707,7 @@ var Boot = (function () {
     cfgV: 0                      // номер настроек: поднимается, когда меняем значение по умолчанию
   };
   var game = null, brains = [];
-  var BUILD = '11.12 11:27';        // подставляет build.py — чтобы было видно, какая версия открыта
+  var BUILD = '11.12 11:46';        // подставляет build.py — чтобы было видно, какая версия открыта
 
   function load() {
     try {
@@ -12842,6 +12868,8 @@ var Boot = (function () {
     brains = [];
     for (i = 0; i < N; i++)
       brains.push((i === 0 || Net.S.conns[i].conn) ? null : new Bots.Brain(game, i, CFG.level));
+    // за столом был бот хоть раз — такая партия в «Записанные» сама не попадает
+    if (brains.some(function (b) { return !!b; })) game.botEver = true;
     game.mid = rtMid(true);
     Bots.seatTable(game);                 // у хозяина: монстры ли за столом — один раз на партию
     UI.setSpeed(CFG.speed);
@@ -12944,7 +12972,7 @@ var Boot = (function () {
     return {
       v: 1, ts: Date.now(),
       name: myName(), face: CFG.face, ch: CFG.myChar, uid: Net.myUid(),
-      faces: myFaces(), ach: achList(), stats: stats(), rt: rtLoad(), sheets: shList()
+      faces: myFaces(), ach: achList(), stats: stats(), rt: rtLoad(), sheets: shList().slice(0, SH_CLOUD)
     };
   }
 
@@ -14911,7 +14939,7 @@ var Boot = (function () {
      столом результат ничем не проверить.
      Хранится в «klabor-sheets» и едет в профиль (файлом и в облако).
      ============================================================ */
-  var SH_KEY = 'klabor-sheets', SH_MAX = 30;
+  var SH_KEY = 'klabor-sheets', SH_MAX = 400, SH_CLOUD = 150;
   function shList() {
     try { var a = JSON.parse(localStorage.getItem(SH_KEY) || '[]'); return Array.isArray(a) ? a : []; }
     catch (e) { return []; }
@@ -14926,6 +14954,34 @@ var Boot = (function () {
   function shPut(s) {
     s.ts = Date.now();
     var a = shList().filter(function (x) { return x.id !== s.id; }); a.push(s); shSaveAll(a);
+    if (shHosting(s.id)) Net.sheetOut(s);       // за столом записи — сразу всем сидящим
+  }
+  function shHosting(id) { return !!(Net.S.on && Net.S.host && Net.S.cfg && Net.S.cfg.kind === 'sheet' && (!id || Net.S.cfg.sheetId === id)); }
+  // место за столом → сторона записи (напару место 0 и 2 — одна команда)
+  function shSideOfSeat(N, seat) { return N === 4 ? seat % 2 : seat; }
+  // кто за какой стороной сидит — строкой
+  function shWho(s, seats) {
+    if (!seats || !seats.length) return '';
+    var S2 = shSides(s), out = [];
+    for (var k = 0; k < S2; k++) {
+      var nm = seats.filter(function (x) { return shSideOfSeat(s.N, x.seat) === k && x.name; }).map(function (x) { return esc(x.name) + (x.online ? '' : ' (нет связи)'); });
+      out.push(esc(s.names[k]) + ': ' + (nm.length ? nm.join(' и ') : '—'));
+    }
+    return out.join(' · ');
+  }
+  /* Гость стола записи получил запись: кладём к себе (только смотреть) и,
+     если экран записи открыт, перерисовываем. */
+  var shLive = null;
+  function sheetIn(sh, seat, seats) {
+    if (!sh || !sh.id) return;
+    var c = JSON.parse(JSON.stringify(sh));
+    c.guest = true; c.net = true; c.mine = shSideOfSeat(c.N, seat); c.seats = seats || null;
+    var a = shList().filter(function (x) { return x.id !== c.id; }); c.ts = Date.now(); a.push(c);
+    shSaveAll(a);
+    shLive = c.id;
+    var t = document.querySelector('#splash .navt');
+    if (t && document.querySelector('#splash [data-shlive]')) { back(); go(function () { scrSheet(c.id); }); }
+    else if (document.querySelector('#splash [data-guestsheet]')) go(function () { scrSheet(c.id); });
   }
   function shGet(id) { return shList().filter(function (x) { return x.id === id; })[0] || null; }
   // слияние при загрузке профиля: по номеру записи, свежая побеждает
@@ -14947,6 +15003,14 @@ var Boot = (function () {
       var r = { h: h, no: hi + 1, fin: [], mark: [] };
       for (i = 0; i < S; i++) { r.fin.push(0); r.mark.push(''); }
       if (h.redeal) { r.redeal = true; rows.push(r); return; }
+      if (h.fin) {                       // автозапись сетевой партии: итог раздачи уже посчитан столом
+        r.fin = h.fin.slice(); r.raw = h.fin.slice(); r.hang = !!h.hang; r.pot = !!h.pot;
+        if (h.beit) { beits[h.decl]++; r.beit = true; r.mark[h.decl] = 'бейт' + (beits[h.decl] >= 3 ? ' №' + beits[h.decl] + ' −100' : ''); }
+        if (h.hang) r.mark[h.decl] = 'висяк';
+        for (i = 0; i < S; i++) tot[i] += r.fin[i];
+        if (h.tot) tot = h.tot.slice();   // счёт стола как есть (матч из раундов обнуляет счёт)
+        r.tot = tot.slice(); rows.push(r); return;
+      }
       var raw = [];
       for (i = 0; i < S; i++) {
         var v = +(h.cards[i] || 0);
@@ -14985,6 +15049,7 @@ var Boot = (function () {
     // кто дошёл до порога и один наверху — победил
     var top = Math.max.apply(null, tot), nTop = tot.filter(function (v) { return v === top; }).length;
     if (top >= s.target && nTop === 1) over = tot.indexOf(top);
+    if (s.win != null) over = s.win;
     return { rows: rows, tot: tot, beits: beits, carry: carry, over: over };
   }
   // кто сдаёт следующую раздачу: по кругу мест, пересдача тоже двигает сдачу
@@ -14993,27 +15058,83 @@ var Boot = (function () {
     return s.N === 4 ? seat % 2 : seat;
   }
 
+  var MONTHS = ['Январь', 'Февраль', 'Март', 'Апрель', 'Май', 'Июнь', 'Июль', 'Август', 'Сентябрь', 'Октябрь', 'Ноябрь', 'Декабрь'];
+  var shOpen = null, shShown = {}, SH_PAGE = 15;
+  function shRow(s) {
+    var c = shCalc(s), d = new Date(s.at);
+    return '<div class="row"><button class="btn wide shitem" data-sh="' + esc(s.id) + '">' +
+      '<span class="shd">' + d.getDate() + '.' + ('0' + (d.getMonth() + 1)).slice(-2) + (s.net ? ' · по сети' : '') + '</span>' +
+      esc(s.names.join(' — ')) + ' · ' + c.tot.join(' : ') +
+      (c.over >= 0 ? ' · победа ' + esc(s.names[c.over]) : ' · раздач ' + s.hands.length) + '</button></div>';
+  }
   function scrSheets() {
-    var list = shList();
+    var list = shList().slice().sort(function (x, y) { return x.at < y.at ? 1 : -1; });
+    var now = new Date(), curKey = now.getFullYear() + '-' + now.getMonth();
+    if (!shOpen) { shOpen = {}; shOpen[curKey] = true; if (list.length) { var d0 = new Date(list[0].at); shOpen[d0.getFullYear() + '-' + d0.getMonth()] = true; } }
+    var years = {}, order = [];
+    list.forEach(function (s) {
+      var d = new Date(s.at), y = d.getFullYear(), k = y + '-' + d.getMonth();
+      if (!years[y]) { years[y] = { keys: [], m: {} }; order.push(y); }
+      if (!years[y].m[k]) { years[y].m[k] = []; years[y].keys.push(k); }
+      years[y].m[k].push(s);
+    });
+    var hist = order.map(function (y) {
+      var Y = years[y], n = 0; Y.keys.forEach(function (k) { n += Y.m[k].length; });
+      var yOpen = shOpen['y' + y] !== false;
+      return '<div class="row"><button class="btn wide shgrp" data-yr="' + y + '">' + (yOpen ? '▾ ' : '▸ ') + y +
+        ' <span class="dim">· ' + n + '</span></button></div>' + (!yOpen ? '' : Y.keys.map(function (k) {
+          var arr = Y.m[k], open = !!shOpen[k], show = shShown[k] || SH_PAGE;
+          return '<div class="row"><button class="btn wide shgrp shmon" data-mo="' + k + '">' + (open ? '▾ ' : '▸ ') +
+            MONTHS[+k.split('-')[1]] + ' <span class="dim">· ' + arr.length + '</span></button></div>' +
+            (!open ? '' : arr.slice(0, show).map(shRow).join('') +
+              (arr.length > show ? '<div class="row"><button class="btn wide" data-more="' + k + '">Показать ещё ' +
+                Math.min(SH_PAGE, arr.length - show) + ' из ' + (arr.length - show) + '</button></div>' : ''));
+        }).join(''));
+    }).join('');
     var body = '<div class="row"><button class="btn pri wide" data-m="shnew">Новая запись</button></div>' +
       '<div class="hint">Для игры за живым столом: отмечаете, что было в раздаче и сколько взяли ' +
       'картами, — счёт, бейты, висяк и штрафы программа ведёт сама, по правилам из «Правил». ' +
+      'Сетевые партии, где за столом не было ни одного бота, записываются сюда сами — каждому участнику. ' +
       'Записи хранятся в профиле; в рейтинг и статистику они не идут.</div>' +
-      (list.length ? '<h4 class="hd">Записанные партии</h4>' + list.map(function (s) {
-        var c = shCalc(s);
-        return '<div class="row"><button class="btn wide" data-sh="' + esc(s.id) + '">' +
-          esc(s.names.join(' — ')) + ' · ' + c.tot.join(' : ') + ' · до ' + s.target +
-          (c.over >= 0 ? ' · победа ' + esc(s.names[c.over]) : ' · раздач ' + s.hands.length) +
-          ' · ' + new Date(s.at).toLocaleDateString() + '</button></div>';
-      }).join('') : '<div class="hint">Записей пока нет.</div>');
+      (list.length ? '<h4 class="hd">Записанные партии · ' + list.length + '</h4>' + hist : '<div class="hint">Записей пока нет.</div>');
     screen({
       title: 'Записать партию', body: body,
-      wire: function (ev) {
-        var b = ev.target.closest('[data-m],[data-sh]'); if (!b) return;
+      wire: function (ev, m) {
+        var b = ev.target.closest('[data-m],[data-sh],[data-yr],[data-mo],[data-more]'); if (!b) return;
+        var keep = m.querySelector('.dlg') ? m.querySelector('.dlg').scrollTop : 0;
         if (b.dataset.sh) return go(function () { scrSheet(b.dataset.sh); });
         if (b.dataset.m === 'shnew') return go(scrSheetNew);
+        if (b.dataset.yr) shOpen['y' + b.dataset.yr] = shOpen['y' + b.dataset.yr] === false;
+        if (b.dataset.mo) shOpen[b.dataset.mo] = !shOpen[b.dataset.mo];
+        if (b.dataset.more) shShown[b.dataset.more] = (shShown[b.dataset.more] || SH_PAGE) + SH_PAGE;
+        back(); go(scrSheets);
+        var d2 = document.querySelector('#splash .dlg'); if (d2) d2.scrollTop = keep;
       }
     });
+  }
+
+  /* Автозапись сетевой партии без ботов: из журнала партии (GLOG) — итоги
+     раздач, как их посчитал стол. Номер записи — по номеру партии, поэтому у
+     всех участников он один и тот же, и через облако запись не двоится. */
+  function autoSheet(G, g) {
+    var pairs = !!G.pairs, N = G.N, S = pairs ? 2 : N, i, nm = G.names || [];
+    var names = [];
+    if (pairs) names = [nm[0] + ' и ' + nm[2], nm[1] + ' и ' + nm[3]];
+    else for (i = 0; i < N; i++) names.push(nm[i] || ('Игрок ' + (i + 1)));
+    var side = function (p) { return pairs ? p % 2 : p; };
+    var hands = [];
+    (G.hands || []).forEach(function (H) {
+      if (H.redeal) { hands.push({ redeal: true }); return; }
+      if (!H.res || !H.res.final) return;
+      var tot = H.score ? (pairs ? [H.score[0], H.score[1]] : H.score.slice(0, S)) : null;
+      hands.push({ decl: side(H.decl), fin: H.res.final.slice(0, S), beit: !!H.res.beit, hang: !!H.res.hang, tot: tot });
+    });
+    if (!hands.length) return;
+    var win = g.winSide != null ? g.winSide : (g.winner != null && g.winner >= 0 ? side(g.winner) : null);
+    var s = { id: 'net-' + (G.mid || g.mid || G.at), at: G.at, N: N, target: G.target || 0, names: names,
+      start: names.map(function () { return 0; }), hands: hands, net: true, auto: true, mine: side(G.me), win: win };
+    if (!s.target) s.target = Math.max.apply(null, hands[hands.length - 1].tot || [0]);
+    shPut(s);
   }
 
   function scrSheetNew() {
@@ -15069,7 +15190,14 @@ var Boot = (function () {
     var head = '<table class="prof"><tr><td></td>' + s.names.map(function (n) { return '<td class="v">' + esc(n) + '</td>'; }).join('') + '</tr>' +
       '<tr><td>Счёт</td>' + c.tot.map(function (v) { return '<td class="v">' + v + '</td>'; }).join('') + '</tr>' +
       '<tr><td>Бейтов</td>' + c.beits.map(function (v) { return '<td class="v">' + v + '</td>'; }).join('') + '</tr></table>';
-    var note = c.over >= 0 ? '<div class="calc">Партия окончена: победа — ' + esc(s.names[c.over]) + ', ' + c.tot.join(' : ') + '.</div>'
+    var ro = !!s.auto || !!s.guest;
+    var hosting = shHosting(s.id);
+    var seatsNow = hosting ? Net.S.conns.map(function (cn, k) { return { seat: k, name: cn.name || '', online: !!cn.conn || k === 0 }; }) : s.seats;
+    var who = shWho(s, seatsNow);
+    var note = s.guest ? '<div class="hint" data-shlive="1">Запись ведёт хозяин стола' + (Net.S.on && !Net.S.host ? ' ' + Net.S.code : '') +
+        '; всё, что он запишет, приходит сюда и остаётся в ваших записях.' + (s.mine != null ? ' Ваша сторона — ' + esc(s.names[s.mine]) + '.' : '') +
+        (who ? '<br>' + who : '') + '</div>'
+      : ro ? '<div class="hint">Партия по сети, записана сама по итогам стола' + (c.over >= 0 ? ': победа — ' + esc(s.names[c.over]) : '') + '.</div>' : c.over >= 0 ? '<div class="calc">Партия окончена: победа — ' + esc(s.names[c.over]) + ', ' + c.tot.join(' : ') + '.</div>'
       : '<div class="hint">Сдаёт ' + esc(s.names[shDealer(s, s.hands.length)]) + '. Играем до ' + s.target + '.' +
         (c.carry ? ' Висят очки прошлой раздачи: ' + c.carry.join(' : ') + ' — следующая раздача играется на них.' : '') + '</div>';
     var rows = c.rows.slice().reverse().map(function (r) {
@@ -15081,19 +15209,44 @@ var Boot = (function () {
         }).join('') + '</tr>';
     }).join('');
     var body = head + note +
-      (c.over < 0 ? '<div class="row"><button class="btn pri wide" data-m="shadd">Записать раздачу</button>' +
+      (c.over < 0 && !ro ? '<div class="row"><button class="btn pri wide" data-m="shadd">Записать раздачу</button>' +
         '<button class="btn wide" data-m="shredeal">Пересдача</button></div>' : '') +
-      (s.hands.length ? '<div class="row"><button class="btn wide" data-m="shundo">Отменить последнюю</button></div>' : '') +
+      (s.hands.length && !ro ? '<div class="row"><button class="btn wide" data-m="shundo">Отменить последнюю</button></div>' : '') +
       (rows ? '<h4 class="hd">Раздачи</h4><table class="prof">' + rows + '</table>' : '') +
+      (!ro ? (hosting
+        ? '<h4 class="hd" data-shhost="1">Стол записи по сети</h4>' + codeBox(Net.S.code, 'код — игроки входят через «Присоединиться к игре» и садятся на места') +
+          '<div class="seats" id="seatsBox"' + (s.N === 4 ? ' data-swap="1"' : '') + '>' + seatRows(hostSeatList(), s.N === 4) + '</div>' +
+          (who ? '<div class="hint">' + who + '</div>' : '') +
+          '<div class="row"><button class="btn wide" data-m="shnetoff">Закрыть стол записи</button></div>'
+        : '<div class="row"><button class="btn wide" data-m="shnet">Позвать игроков по сети</button></div>' +
+          '<div class="hint">Игроки за живым столом заходят по коду со своих телефонов, садятся на свои места — ' +
+          'и каждая записанная вами раздача приходит им, а партия остаётся в их записях.</div>') : '') +
       '<div class="row"><button class="btn wide" data-m="shdel">Удалить запись</button></div>';
     screen({
       title: esc(s.names.join(' — ')), body: body,
       wire: function (ev) {
-        var b = ev.target.closest('[data-m]'); if (!b) return;
+        var b = ev.target.closest('[data-m],.seatrow[data-swap]'); if (!b) return;
         var v = b.dataset.m;
         if (v === 'shadd') return dlgSheetHand(s, function () { scrSheetRe(id); });
         if (v === 'shredeal') { s.hands.push({ redeal: true }); shPut(s); return scrSheetRe(id); }
         if (v === 'shundo') { s.hands.pop(); shPut(s); return scrSheetRe(id); }
+        if (v === 'shnet') {
+          if (Net.S.on) return UI.toast('Сначала закройте другой стол по сети.');
+          b.textContent = 'Поднимаю стол…';
+          var hn = myName() || 'Хозяин';
+          return Net.createRoom({ N: s.N, o: { players: s.N, pairs: s.N === 4, target: s.target }, kind: 'sheet', sheetId: s.id },
+            hn, function () { Net.lobbyPush(); if (document.querySelector('#splash [data-shhost]')) scrSheetRe(id); }, null, CFG.face)
+            .then(function () { netBtn(); Net.sheetOut(s); scrSheetRe(id); })
+            .catch(function (e) { UI.toast('Не вышло: ' + (e && e.message ? e.message : e)); scrSheetRe(id); });
+        }
+        if (v === 'shnetoff') { try { Net.closeTable('Хозяин закрыл стол записи.'); } catch (e) { Net.leave(); } netBtn(); return scrSheetRe(id); }
+        var sw = ev.target.closest('.seatrow[data-swap]');
+        if (sw && hosting) {
+          var seat = +sw.dataset.swap;
+          if (swapPick < 0) swapPick = seat; else if (swapPick === seat) swapPick = -1;
+          else { Net.swapSeats(swapPick, seat); swapPick = -1; }
+          return scrSheetRe(id);
+        }
         if (v === 'shdel') return UI.modal('<h3>Удалить запись?</h3><div class="sub">' + esc(s.names.join(' — ')) + ', ' +
           c.tot.join(' : ') + '. Вернуть будет нельзя.</div>' +
           '<div class="row"><button class="btn wide" data-r="1">Удалить</button>' +
@@ -15454,6 +15607,16 @@ var Boot = (function () {
 
   /* ---------- лобби гостя ---------- */
   function scrGuestLobby() {
+    if (Net.S.cfg && Net.S.cfg.kind === 'sheet') {
+      var live = shLive && shGet(shLive);
+      if (live && Net.S.cfg.sheetId === live.id) return scrSheet(live.id);
+      return screen({
+        title: 'Стол записи', sub: 'Хозяин ведёт счёт живой партии — запись придёт сюда, как только он её пришлёт.',
+        body: '<div class="hint" data-guestsheet="1">Вы за столом ' + Net.S.code + ', место ' + (Net.S.seat + 1) + '.</div>' +
+          '<div class="row"><button class="btn wide" data-m="out">Выйти со стола</button></div>',
+        wire: function (ev) { var b = ev.target.closest('[data-m]'); if (!b) return; Net.leave(); netBtn(); back(); }
+      });
+    }
     var o = (Net.S.cfg && Net.S.cfg.o) || {};
     var body =
       codeBox(Net.S.key, 'ваш ключ места — по нему вернётесь после обрыва') +
@@ -15602,6 +15765,7 @@ var Boot = (function () {
         for (var i = 0; i < game.N; i++) {
           var wasBot = i !== 0 && (!d.conns[i] || d.conns[i].bot === undefined || d.conns[i].bot);
           brains.push(wasBot ? new Bots.Brain(game, i, CFG.level) : null);
+          if (wasBot) game.botEver = true;
         }
         Talk.reset();
         UI.setSpeed(CFG.speed);
@@ -15703,7 +15867,7 @@ var Boot = (function () {
     hallCard: hallCard, hallProfile: hallProfile,
     CFG: CFG, dlgSettings: dlgSettings, unlockFace: unlockFace, facesLine: facesLine,
     ach: ach, achHas: achHas, achTake: achTake, ACH: ACH,
-    profileText: profileText, profileLoad: profileLoad, profileSave: profileSave,
+    profileText: profileText, profileLoad: profileLoad, profileSave: profileSave, autoSheet: autoSheet, sheetIn: sheetIn,
     BOTNAMES: BOTNAMES, rollBots: rollBots,
     lobbyRefresh: lobbyRefresh, lobbySeat: lobbySeat, netBtn: netBtn, talkBtn: talkBtn, save: save,
     /* рейтинг */
