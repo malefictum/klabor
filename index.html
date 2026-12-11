@@ -651,6 +651,19 @@ h4.hd:first-child{margin-top:0}
 .dlg h3{margin:0 0 4px;font:700 20px/1.2 "PT Serif",Georgia,serif;color:var(--gold)}
 .dlg .sub{font-size:13px;color:#a9bcc0;margin-bottom:14px}
 .row{display:flex;gap:8px;flex-wrap:wrap;margin-top:12px}
+/* запись живой партии: крупные кнопки под палец */
+.shside{border:1px solid var(--line);border-radius:12px;padding:8px 12px 12px;margin-top:12px}
+.shrow{display:flex;align-items:center;gap:10px;margin-top:8px}
+.shrow .lb{flex:1;font-size:15px}
+.shrow .lb.nm{font-weight:700;color:var(--gold);font-size:16px}
+.shrow .btn.st{width:46px;height:46px;padding:0;font-size:22px;line-height:1;flex:none}
+.shrow .btn.st:disabled{opacity:.3}
+.shrow .n{min-width:26px;text-align:center;font-weight:700;font-size:18px}
+.fld.shpts{width:120px;flex:none;margin:0;text-align:right;font-size:20px;font-weight:700}
+.shtog{display:flex;gap:8px;margin-top:10px}
+.shtog .btn{flex:1;min-height:44px}
+.shtog .btn.on{background:rgba(216,178,106,.22);border-color:var(--gold);color:var(--gold)}
+.shbtns .btn{min-height:48px}
 .btn{
   padding:10px 16px;border-radius:9px;border:1px solid var(--line);background:rgba(255,255,255,.06);
   font-size:14px;font-weight:600;transition:.13s
@@ -10061,6 +10074,7 @@ var UI = (function () {
 
   /* ---------- события движка ---------- */
   function handleEvent(e, next) {
+    try { GLOG.ev(g, e, ME); } catch (err) { }       // журнал партий (профиль → «Скачать журнал»)
     brains.forEach(function (b) {
       if (!b) return;                       // за это место играет человек — мозгов нет
       if (e.e === 'trick') b.observeTrick(e.plays, e.plays[0].c.s);
@@ -12167,6 +12181,168 @@ var UI = (function () {
   };
 })();
 
+/* ================= ЖУРНАЛ ПАРТИЙ (10.12.2026) =================
+
+   Ник: «сделай логирование партий… человек может зайти в профиль и
+   скачать файл лога всех раскладов и действий — нужно для анализа ошибок».
+
+   Пишем каждую партию: руки, открытую карту, торг, комбинации, беллу,
+   все взятки и итог раздачи. Хранится в браузере (localStorage
+   «klaborLog»), последние партии — пока журнал не перерастёт ~1.5 МБ.
+   Скачивается из профиля одним текстовым файлом: сверху каждой раздачи
+   — читаемый разбор, снизу строка «DATA {json}» — для разбора программой
+   (oracle.js и др.).
+
+   Чужие руки пишем ТОЛЬКО в партии без сети: за сетевым столом журнал
+   знает лишь свои карты и то, что видели все, — иначе хозяин стола
+   мог бы подсмотреть чужие руки, скачав журнал посреди партии. */
+var GLOG = (function () {
+  'use strict';
+  var KEY = 'klaborLog', LIMIT = 1500000;
+  var RN = { J: 'В', Q: 'Д', K: 'К', A: 'Т' }, SN = { S: '♠', H: '♥', C: '♣', D: '♦' };
+  var games = null, cur = null, curG = null, hand = null;
+
+  function load() {
+    if (games) return games;
+    try { games = JSON.parse(localStorage.getItem(KEY) || '[]'); } catch (e) { games = []; }
+    if (!Array.isArray(games)) games = [];
+    return games;
+  }
+  function store() {
+    try {
+      var s = JSON.stringify(games);
+      while (s.length > LIMIT && games.length > 1) { games.shift(); s = JSON.stringify(games); }
+      localStorage.setItem(KEY, s);
+    } catch (e) { }
+  }
+  function cs(c) { return c ? (RN[c.r] || c.r) + (SN[c.s] || c.s) : '—'; }
+  function ids(h) { return (h || []).map(function (c) { return c.r + c.s; }); }
+  function netOn() { try { return !!(typeof Net !== 'undefined' && Net.S && Net.S.on); } catch (e) { return false; } }
+
+  function startGame(g, me) {
+    load();
+    curG = g; hand = null;
+    /* Тот же стол после возврата по сети приходит новым объектом — пишем
+       в ту же партию, а не заводим вторую. */
+    if (cur && g.mid && cur.mid === g.mid) return;
+    var o = g.o || {};
+    cur = { at: new Date().toISOString(), N: g.N, pairs: !!o.pairs, target: o.target || null, mid: g.mid || null,
+      net: netOn(), me: me, names: (g.names || []).slice(), hands: [] };
+    games.push(cur);
+  }
+
+  // событие движка — из UI.handleEvent, в том порядке, в каком его видит игрок
+  function ev(g, e, me) {
+    if (!g || !e) return;
+    if (g !== curG) startGame(g, me);
+    var full = !cur.net;
+    switch (e.e) {
+      case 'deal':
+        hand = { no: g.handNo || 0, dealer: e.dealer, up: e.up ? e.up.r + e.up.s : null,
+          deal: full ? g.hands.map(ids) : null, mine: ids(g.hands[me]),
+          bids: [], tricks: [], combos: [], bella: [] };
+        if (g.hangForce != null) hand.hang = true;
+        // раздачу с тем же номером (повтор после возврата) заменяем, а не дублируем
+        var old = -1;
+        for (var k = 0; k < cur.hands.length; k++) if (cur.hands[k].no === hand.no && !cur.hands[k].redeal) old = k;
+        if (old >= 0 && old === cur.hands.length - 1) cur.hands[old] = hand; else cur.hands.push(hand);
+        break;
+      case 'bid': if (hand) hand.bids.push({ p: e.p, pass: true }); break;
+      case 'trump':
+        if (hand) { hand.bids.push({ p: e.p, suit: e.suit, round: e.round, forced: !!e.forced });
+          hand.trump = e.suit; hand.decl = e.p; }
+        break;
+      case 'redeal': if (hand) hand.redeal = e.why; break;
+      case 'swap7': if (hand) hand.swap7 = e.p; break;
+      case 'play-start':
+        /* Стол проигрывает события с анимацией, и человек успевает сходить
+           раньше, чем очередь дойдёт до этого места: руку восстанавливаем —
+           что на руках плюс что уже легло на стол. */
+        if (hand) {
+          hand.decl = e.p; hand.trump = g.trump;
+          var st = (g.hands || []).map(function (h) { return (h || []).slice(); });
+          for (var q = st.length; q < g.N; q++) st.push([]);
+          (g.tricks || []).forEach(function (t) { (t.plays || []).forEach(function (x) { if (st[x.p]) st[x.p].push(x.c); }); });
+          (g.cur || []).forEach(function (x) { if (st[x.p]) st[x.p].push(x.c); });
+          hand.play = full ? st.map(ids) : null; hand.mineP = ids(st[me]);
+        }
+        break;
+      case 'combo':
+        if (hand && e.declare && e.kind && !hand.combos.some(function (c) { return c.p === e.p && c.kind === e.kind; }))
+          hand.combos.push({ p: e.p, kind: e.kind });
+        break;
+      case 'comboWin': if (hand) hand.comboWin = { p: e.p, pts: e.pts }; break;
+      case 'bella': if (hand) hand.bella.push(e.p); break;
+      case 'trick':
+        if (hand) hand.tricks.push({ w: e.w, v: e.v, plays: e.plays.map(function (x) { return [x.p, x.c.r + x.c.s]; }) });
+        break;
+      case 'hand-end':
+        if (hand && e.res) {
+          var r = e.res;
+          hand.res = { raw: r.raw, final: r.final, beit: !!r.beit, hang: !!r.hang, shtraf: !!r.shtraf,
+            comboKind: r.comboKind || null, bella: r.bella || null, last: r.last || null };
+          hand.score = e.score;
+        }
+        if (g.over) cur.over = true;
+        store(); break;
+    }
+  }
+
+  function card(id) { return cs({ r: id.slice(0, -1), s: id.slice(-1) }); }
+  function textOf() {
+    load();
+    var out = ['ЖУРНАЛ ПАРТИЙ КЛАБОРА — ' + new Date().toLocaleString(),
+      'Партий: ' + games.length + '. В сетевых партиях чужие руки не записываются.', ''];
+    games.forEach(function (G, gi) {
+      var nm = function (p) { return (G.names && G.names[p]) || ('игрок ' + p); };
+      out.push('==================================================================');
+      out.push('ПАРТИЯ ' + (gi + 1) + ' · ' + G.at.replace('T', ' ').slice(0, 16) + ' · ' +
+        (G.N === 4 ? (G.pairs ? 'вчетвером напару' : 'вчетвером') : G.N === 2 ? 'дуэль' : 'втроём') +
+        (G.target ? ' · до ' + G.target : '') + (G.net ? ' · по сети' : '') + ' · вы — ' + nm(G.me) + (G.over ? '' : ' · не доиграна'));
+      if (G.pairs) out.push('Команды: ' + nm(0) + ' и ' + nm(2) + ' — против ' + nm(1) + ' и ' + nm(3));
+      G.hands.forEach(function (H, hi) {
+        out.push('');
+        out.push('--- Раздача ' + (hi + 1) + ' · сдаёт ' + nm(H.dealer) + (H.up ? ' · открыта ' + card(H.up) : '') + (H.hang ? ' · висяковая' : ''));
+        var rows = H.play || H.deal;
+        if (rows) rows.forEach(function (h, p) { out.push('  ' + nm(p) + ': ' + h.map(card).join(' ')); });
+        else out.push('  ' + nm(G.me) + ': ' + (H.mineP || H.mine || []).map(card).join(' '));
+        if (H.bids.length) out.push('  Торг: ' + H.bids.map(function (b) {
+          return nm(b.p) + (b.pass ? ' — пас' : ' — ' + (SN[b.suit] || b.suit) + (b.round === 2 ? ' (2 круг)' : '') + (b.forced ? ' обяз' : ''));
+        }).join(', '));
+        if (H.redeal) { out.push('  Пересдача: ' + H.redeal); return; }
+        if (H.trump) out.push('  Козырь ' + (SN[H.trump] || H.trump) + ', играет ' + nm(H.decl));
+        if (H.combos.length) out.push('  Заявки: ' + H.combos.map(function (c) { return nm(c.p) + ' ' + ({ T: 'терц', P: 'полтина' }[c.kind] || c.kind || 'комбинация'); }).join(', ') +
+          (H.comboWin ? ' · записал ' + nm(H.comboWin.p) + ' ' + H.comboWin.pts : ''));
+        if (H.bella.length) out.push('  Белла: ' + nm(H.bella[0]));
+        H.tricks.forEach(function (t, ti) {
+          out.push('  ' + (ti + 1) + '. ' + t.plays.map(function (x) { return nm(x[0]) + ' ' + card(x[1]); }).join(', ') +
+            '  → ' + nm(t.w) + ' +' + t.v);
+        });
+        if (H.res) {
+          var R = H.res;
+          out.push('  Итог: ' + (R.final || []).join(' : ') + (R.beit ? ' · БЕЙТ' : '') + (R.hang ? ' · ВИСЯК' : '') + (R.shtraf ? ' · −100 за бейт' : '') +
+            (H.score ? ' · счёт ' + (G.pairs ? H.score.slice(0, 2) : H.score).join(' : ') : ''));
+        }
+        out.push('  DATA ' + JSON.stringify(H));
+      });
+      out.push('');
+    });
+    return out.join('\n');
+  }
+  function count() { load(); var h = 0; games.forEach(function (G) { h += G.hands.length; }); return { games: games.length, hands: h }; }
+  function download() {
+    var blob = new Blob([textOf()], { type: 'text/plain;charset=utf-8' });
+    var a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = 'klabor-log-' + new Date().toISOString().slice(0, 10) + '.txt';
+    document.body.appendChild(a); a.click();
+    setTimeout(function () { URL.revokeObjectURL(a.href); a.remove(); }, 1500);
+    return a.download;
+  }
+  function clear() { games = []; cur = null; curG = null; hand = null; try { localStorage.removeItem(KEY); } catch (e) { } }
+  return { ev: ev, text: textOf, count: count, download: download, clear: clear };
+})();
+
 
 /* ============================================================
    ОБЛАКО: вход через Google (или почту) и один профиль на всех устройствах.
@@ -12505,7 +12681,7 @@ var Boot = (function () {
     cfgV: 0                      // номер настроек: поднимается, когда меняем значение по умолчанию
   };
   var game = null, brains = [];
-  var BUILD = '10.12 10:56';        // подставляет build.py — чтобы было видно, какая версия открыта
+  var BUILD = '11.12 11:27';        // подставляет build.py — чтобы было видно, какая версия открыта
 
   function load() {
     try {
@@ -12768,7 +12944,7 @@ var Boot = (function () {
     return {
       v: 1, ts: Date.now(),
       name: myName(), face: CFG.face, ch: CFG.myChar, uid: Net.myUid(),
-      faces: myFaces(), ach: achList(), stats: stats(), rt: rtLoad()
+      faces: myFaces(), ach: achList(), stats: stats(), rt: rtLoad(), sheets: shList()
     };
   }
 
@@ -12865,6 +13041,7 @@ var Boot = (function () {
        номеров партий объединяем — иначе перенос профиля зачёл бы одни
        и те же партии второй раз. */
     if (o.rt) rtSave(Rating.merge(RCFG, rtLoad(), o.rt));
+    if (o.sheets) shMerge(o.sheets);           // записи живых партий: по номеру, свежая побеждает
     if (Net.S.on) Net.updateMe(myName(), CFG.face);
     Hall.updateMe(myName(), CFG.face, hallCard());
     if (!quiet) ach('loadFile');
@@ -14200,6 +14377,12 @@ var Boot = (function () {
       (Cloud.user ? '<div class="hint">Пока вы вошли, номер общий для всех ваших устройств — ' +
         'так один вход не сядет за стол дважды.</div>'
         : '<div class="row"><button class="btn wide" data-m="newuid">Сменить номер</button></div>') +
+      '<h4 class="hd">Журнал партий</h4>' +
+      '<div class="hint">Все раздачи последних партий: руки, торг, заявки, каждая взятка и итог — ' +
+      'текстовым файлом, для разбора ошибок. ' + (function () { var n = GLOG.count(); return n.games ? 'Сейчас записано партий: ' + n.games + ', раздач: ' + n.hands + '.' : 'Пока пусто — сыграйте партию.'; })() +
+      ' В сетевых партиях чужие руки не пишутся.</div>' +
+      '<div class="row"><button class="btn wide" data-m="logsave">Скачать журнал</button>' +
+      '<button class="btn wide" data-m="logclear">Очистить журнал</button></div>' +
       '<h4 class="hd">Профиль файлом</h4>' +
       '<div class="hint">Один файл уносит с собой всё: имя, портрет, открытые портреты, ' +
       'секреты и статистику. Пригодится, чтобы перенести себя на другой компьютер ' +
@@ -14245,6 +14428,13 @@ var Boot = (function () {
           catch (e2) { UI.toast('Не вышло сохранить: ' + (e2.message || e2)); }
           return;
         }
+        if (b.dataset.m === 'logsave') {
+          if (!GLOG.count().games) return UI.toast('Журнал пуст — сыграйте партию.');
+          try { UI.toast('Журнал сохранён в файл ' + GLOG.download()); }
+          catch (e3) { UI.toast('Не вышло сохранить: ' + (e3.message || e3)); }
+          return;
+        }
+        if (b.dataset.m === 'logclear') { GLOG.clear(); UI.toast('Журнал очищен.'); return scrProfile(); }
         if (b.dataset.m === 'newuid') {
           Net.newUid();
           UI.toast('Новый номер игрока. За столы, где вы уже сидели, вы теперь другой человек.');
@@ -14708,6 +14898,303 @@ var Boot = (function () {
   }
 
   /* ============================================================
+     ЗАПИСЬ ПАРТИИ — подсчёт очков для тех, кто играет за живым столом
+     (11.12.2026). Ник: «можно сделать функционал просто подсчёта очков
+     для тех, кто играет клабор оффлайн… записывать партии в своём сейве».
+     Отмечают, что было в раздаче (кто играл, терцы, полтины, белла,
+     лыжи, штраф) и сколько очков взяли картами — остальное считает
+     программа ПО ТЕМ ЖЕ ПРАВИЛАМ, что и стол: бейт с дележом, висяк на
+     кон, третий и дальше бейт −100, лыжи −100, комбинации пишутся
+     только взявшим хоть одну взятку. Результат пересчитывается из
+     списка раздач каждый раз, поэтому «отменить последнюю» и «поправить»
+     ничего не ломают. В рейтинг и статистику записи не идут: за живым
+     столом результат ничем не проверить.
+     Хранится в «klabor-sheets» и едет в профиль (файлом и в облако).
+     ============================================================ */
+  var SH_KEY = 'klabor-sheets', SH_MAX = 30;
+  function shList() {
+    try { var a = JSON.parse(localStorage.getItem(SH_KEY) || '[]'); return Array.isArray(a) ? a : []; }
+    catch (e) { return []; }
+  }
+  function shSaveAll(a, quiet) {
+    a.sort(function (x, y) { return (y.ts || 0) - (x.ts || 0); });
+    if (a.length > SH_MAX) a.length = SH_MAX;
+    try { localStorage.setItem(SH_KEY, JSON.stringify(a)); } catch (e) { }
+    // при слиянии из облака назад в облако не толкаем — иначе пинг-понг
+    if (!quiet) try { if (window.Cloud && Cloud.push) Cloud.push(); } catch (e) { }
+  }
+  function shPut(s) {
+    s.ts = Date.now();
+    var a = shList().filter(function (x) { return x.id !== s.id; }); a.push(s); shSaveAll(a);
+  }
+  function shGet(id) { return shList().filter(function (x) { return x.id === id; })[0] || null; }
+  // слияние при загрузке профиля: по номеру записи, свежая побеждает
+  function shMerge(list) {
+    if (!Array.isArray(list)) return;
+    var a = shList(), by = {};
+    a.forEach(function (x) { by[x.id] = x; });
+    list.forEach(function (x) { if (x && x.id && (!by[x.id] || (x.ts || 0) > (by[x.id].ts || 0))) by[x.id] = x; });
+    shSaveAll(Object.keys(by).map(function (k) { return by[k]; }), true);
+  }
+  function shSides(s) { return s.N === 3 ? 3 : 2; }
+
+  // итог одной раздачи и всей записи — как Engine.finishHand
+  function shCalc(s) {
+    var S = shSides(s), tot = (s.start || []).slice(), beits = [], carry = null, rows = [], i;
+    for (i = 0; i < S; i++) { tot[i] = +tot[i] || 0; beits.push(0); }
+    var over = -1;
+    s.hands.forEach(function (h, hi) {
+      var r = { h: h, no: hi + 1, fin: [], mark: [] };
+      for (i = 0; i < S; i++) { r.fin.push(0); r.mark.push(''); }
+      if (h.redeal) { r.redeal = true; rows.push(r); return; }
+      var raw = [];
+      for (i = 0; i < S; i++) {
+        var v = +(h.cards[i] || 0);
+        if (h.lyzhi[i]) v = -100;
+        else v += 20 * (+h.terz[i] || 0) + 50 * (+h.polt[i] || 0);
+        if (h.bella === i) v += 20;
+        raw.push(v);
+      }
+      var d = h.decl, best = -Infinity, bi = -1;
+      for (i = 0; i < S; i++) if (i !== d && raw[i] > best) { best = raw[i]; bi = i; }
+      var fin = raw.slice();
+      if (raw[d] === best) {
+        r.hang = true; r.mark[d] = 'висяк';
+        carry = carry ? carry : raw.slice();
+        for (i = 0; i < S; i++) fin[i] = 0;
+      } else if (raw[d] < best) {
+        var pot = 0;
+        if (carry) { for (i = 0; i < S; i++) { pot += Math.max(0, carry[i]); fin[i] = 0; } }
+        else pot = Math.max(0, raw[d]);
+        var foes = S - 1, share = Math.floor(pot / foes);
+        for (i = 0; i < S; i++) if (i !== d) fin[i] += share;
+        fin[bi] += pot - share * foes; fin[d] = 0;
+        beits[d]++; r.beit = true; r.beitNo = beits[d]; r.mark[d] = 'бейт' + (beits[d] >= 3 ? ' №' + beits[d] + ' −100' : '');
+        if (beits[d] >= 3) fin[d] -= 100;
+        carry = null;
+      } else if (carry) { fin = carry.slice(); r.pot = true; carry = null; }
+      for (i = 0; i < S; i++) {
+        if (h.lyzhi[i]) r.mark[i] = (r.mark[i] ? r.mark[i] + ', ' : '') + 'лыжи';
+        if (h.shtraf && h.shtraf[i]) { fin[i] -= 100; r.mark[i] = (r.mark[i] ? r.mark[i] + ', ' : '') + 'штраф −100'; }
+      }
+      r.raw = raw; r.fin = fin;
+      for (i = 0; i < S; i++) tot[i] += fin[i];
+      r.tot = tot.slice();
+      rows.push(r);
+    });
+    // кто дошёл до порога и один наверху — победил
+    var top = Math.max.apply(null, tot), nTop = tot.filter(function (v) { return v === top; }).length;
+    if (top >= s.target && nTop === 1) over = tot.indexOf(top);
+    return { rows: rows, tot: tot, beits: beits, carry: carry, over: over };
+  }
+  // кто сдаёт следующую раздачу: по кругу мест, пересдача тоже двигает сдачу
+  function shDealer(s, k) {
+    var P = s.N === 4 ? 4 : s.N, seat = ((s.dealer0 || 0) + k) % P;
+    return s.N === 4 ? seat % 2 : seat;
+  }
+
+  function scrSheets() {
+    var list = shList();
+    var body = '<div class="row"><button class="btn pri wide" data-m="shnew">Новая запись</button></div>' +
+      '<div class="hint">Для игры за живым столом: отмечаете, что было в раздаче и сколько взяли ' +
+      'картами, — счёт, бейты, висяк и штрафы программа ведёт сама, по правилам из «Правил». ' +
+      'Записи хранятся в профиле; в рейтинг и статистику они не идут.</div>' +
+      (list.length ? '<h4 class="hd">Записанные партии</h4>' + list.map(function (s) {
+        var c = shCalc(s);
+        return '<div class="row"><button class="btn wide" data-sh="' + esc(s.id) + '">' +
+          esc(s.names.join(' — ')) + ' · ' + c.tot.join(' : ') + ' · до ' + s.target +
+          (c.over >= 0 ? ' · победа ' + esc(s.names[c.over]) : ' · раздач ' + s.hands.length) +
+          ' · ' + new Date(s.at).toLocaleDateString() + '</button></div>';
+      }).join('') : '<div class="hint">Записей пока нет.</div>');
+    screen({
+      title: 'Записать партию', body: body,
+      wire: function (ev) {
+        var b = ev.target.closest('[data-m],[data-sh]'); if (!b) return;
+        if (b.dataset.sh) return go(function () { scrSheet(b.dataset.sh); });
+        if (b.dataset.m === 'shnew') return go(scrSheetNew);
+      }
+    });
+  }
+
+  function scrSheetNew() {
+    var st = { N: 4, target: 1001, dealer0: 0, start: false };
+    function names(N) { return N === 4 ? ['Мы', 'Вы'] : N === 3 ? ['Я', 'Игрок 2', 'Игрок 3'] : ['Я', 'Соперник']; }
+    function draw() {
+      var nm = names(st.N), S = st.N === 3 ? 3 : 2, i, body =
+        '<h4 class="hd">Кто играет</h4>' +
+        segHTML('shN', st.N, [[4, 'Напару'], [3, 'Втроём'], [2, 'Дуэль']]) +
+        '<h4 class="hd">' + (st.N === 4 ? 'Команды' : 'Игроки') + '</h4>';
+      for (i = 0; i < S; i++) body += '<input class="fld" id="shName' + i + '" maxlength="16" value="' + esc(nm[i]) + '">';
+      body += '<h4 class="hd">Играем до</h4>' +
+        segHTML('shT', st.target, [[301, '301'], [501, '501'], [1001, '1001']]) +
+        '<h4 class="hd">Первыми сдают</h4>' +
+        segHTML('shD', st.dealer0, nm.map(function (n, k) { return [k, esc(n)]; })) +
+        '<h4 class="hd">Начальный счёт</h4>' +
+        segHTML('shS', st.start ? 1 : 0, [[0, 'С нуля'], [1, 'Продолжить с бумаги']]);
+      if (st.start) for (i = 0; i < S; i++)
+        body += '<input class="fld" id="shStart' + i + '" inputmode="numeric" placeholder="' + esc(nm[i]) + ': очки">';
+      body += '<div class="row"><button class="btn pri wide" data-m="shgo">Начать запись</button></div>';
+      screen({
+        title: 'Новая запись', body: body,
+        wire: function (ev, m) {
+          var sg = ev.target.closest('.seg button');
+          if (sg) {
+            var id = sg.parentNode.id, v = +sg.dataset.v;
+            if (id === 'shN') { st.N = v; st.dealer0 = 0; if (v === 2 && st.target === 1001) st.target = 501; }
+            if (id === 'shT') st.target = v;
+            if (id === 'shD') st.dealer0 = v;
+            if (id === 'shS') st.start = !!v;
+            return draw();
+          }
+          var b = ev.target.closest('[data-m]'); if (!b || b.dataset.m !== 'shgo') return;
+          var s = { id: 'sh' + Date.now().toString(36) + Math.floor(Math.random() * 1e4).toString(36),
+            at: new Date().toISOString(), N: st.N, target: st.target, names: [], start: [], hands: [],
+            dealer0: st.N === 4 ? st.dealer0 : st.dealer0 };
+          for (var k = 0; k < S; k++) {
+            var f = m.querySelector('#shName' + k);
+            s.names.push((f && f.value.trim()) || nm[k]);
+            var z = m.querySelector('#shStart' + k);
+            s.start.push(z ? (parseInt(z.value, 10) || 0) : 0);
+          }
+          shPut(s); back(); go(function () { scrSheet(s.id); });
+        }
+      });
+    }
+    draw();
+  }
+
+  function scrSheet(id) {
+    var s = shGet(id); if (!s) return back();
+    var c = shCalc(s), S = shSides(s), i;
+    var head = '<table class="prof"><tr><td></td>' + s.names.map(function (n) { return '<td class="v">' + esc(n) + '</td>'; }).join('') + '</tr>' +
+      '<tr><td>Счёт</td>' + c.tot.map(function (v) { return '<td class="v">' + v + '</td>'; }).join('') + '</tr>' +
+      '<tr><td>Бейтов</td>' + c.beits.map(function (v) { return '<td class="v">' + v + '</td>'; }).join('') + '</tr></table>';
+    var note = c.over >= 0 ? '<div class="calc">Партия окончена: победа — ' + esc(s.names[c.over]) + ', ' + c.tot.join(' : ') + '.</div>'
+      : '<div class="hint">Сдаёт ' + esc(s.names[shDealer(s, s.hands.length)]) + '. Играем до ' + s.target + '.' +
+        (c.carry ? ' Висят очки прошлой раздачи: ' + c.carry.join(' : ') + ' — следующая раздача играется на них.' : '') + '</div>';
+    var rows = c.rows.slice().reverse().map(function (r) {
+      var h = r.h;
+      if (r.redeal) return '<tr><td>' + r.no + '</td><td colspan="' + S + '" class="dim">пересдача</td></tr>';
+      return '<tr><td>' + r.no + ' <span class="dim">' + esc(s.names[h.decl]) + ' играл' + (r.hang ? ' · висяк' : r.pot ? ' · кон' : '') + '</span></td>' +
+        r.fin.map(function (v, k) {
+          return '<td class="v">' + (v > 0 ? '+' : '') + v + (r.mark[k] ? '<br><span class="dim">' + r.mark[k] + '</span>' : '') + '</td>';
+        }).join('') + '</tr>';
+    }).join('');
+    var body = head + note +
+      (c.over < 0 ? '<div class="row"><button class="btn pri wide" data-m="shadd">Записать раздачу</button>' +
+        '<button class="btn wide" data-m="shredeal">Пересдача</button></div>' : '') +
+      (s.hands.length ? '<div class="row"><button class="btn wide" data-m="shundo">Отменить последнюю</button></div>' : '') +
+      (rows ? '<h4 class="hd">Раздачи</h4><table class="prof">' + rows + '</table>' : '') +
+      '<div class="row"><button class="btn wide" data-m="shdel">Удалить запись</button></div>';
+    screen({
+      title: esc(s.names.join(' — ')), body: body,
+      wire: function (ev) {
+        var b = ev.target.closest('[data-m]'); if (!b) return;
+        var v = b.dataset.m;
+        if (v === 'shadd') return dlgSheetHand(s, function () { scrSheetRe(id); });
+        if (v === 'shredeal') { s.hands.push({ redeal: true }); shPut(s); return scrSheetRe(id); }
+        if (v === 'shundo') { s.hands.pop(); shPut(s); return scrSheetRe(id); }
+        if (v === 'shdel') return UI.modal('<h3>Удалить запись?</h3><div class="sub">' + esc(s.names.join(' — ')) + ', ' +
+          c.tot.join(' : ') + '. Вернуть будет нельзя.</div>' +
+          '<div class="row"><button class="btn wide" data-r="1">Удалить</button>' +
+          '<button class="btn pri wide" data-r="0">Оставить</button></div>', function (m) {
+            m.onclick = function (e2) {
+              var r = e2.target.closest('[data-r]'); if (!r) return;
+              UI.closeModal();
+              if (r.dataset.r === '1') { shSaveAll(shList().filter(function (x) { return x.id !== id; })); back(); }
+            };
+          });
+      }
+    });
+  }
+  // перерисовать запись на месте, не наращивая стопку экранов
+  function scrSheetRe(id) { back(); go(function () { scrSheet(id); }); }
+
+  function dlgSheetHand(s, done) {
+    var S = shSides(s), i, h = { decl: 0,
+      cards: [], terz: [], polt: [], lyzhi: [], shtraf: [], bella: -1 };
+    for (i = 0; i < S; i++) { h.cards.push(''); h.terz.push(0); h.polt.push(0); h.lyzhi.push(false); h.shtraf.push(false); }
+    var auto = s.N === 4;           // вчетвером в игре вся колода: 162 на двоих
+    function preview() {
+      var t = JSON.parse(JSON.stringify(s)); t.hands.push(h);
+      var c = shCalc(t), r = c.rows[c.rows.length - 1];
+      var w = r.beit ? 'Бейт: ' + esc(s.names[h.decl]) + ' не сыграли' : r.hang ? 'Висяк — поровну, очки повиснут' : esc(s.names[h.decl]) + ' сыграли';
+      return '<b>' + w + '</b><br>' + r.raw.join(' : ') + ' → ' + r.fin.map(function (v) { return (v > 0 ? '+' : '') + v; }).join(' : ') +
+        ' · счёт станет ' + c.tot.join(' : ');
+    }
+    // сколько комбинаций вообще можно собрать: терц — 3 карты, полтина — 4;
+    // на руке 8 карт (вчетвером) или 9, напару комбинации команды складываются
+    function fits(t, p) {
+      if (t < 0 || p < 0) return false;
+      return s.N === 4 ? (3 * t + 4 * p <= 16 && t + p <= 4) : (3 * t + 4 * p <= 9);
+    }
+    function step(k, kind, d) {
+      var t = h.terz[k] + (kind === 'T' ? d : 0), p = h.polt[k] + (kind === 'P' ? d : 0);
+      if (fits(t, p)) { h.terz[k] = t; h.polt[k] = p; }
+    }
+    function stepper(k, kind, label, n) {
+      var t = h.terz[k], p = h.polt[k];
+      var canUp = fits(t + (kind === 'T'), p + (kind === 'P'));
+      return '<div class="shrow"><span class="lb">' + label + '</span>' +
+        '<button class="btn st" data-st="' + k + kind + '-"' + (n ? '' : ' disabled') + '>−</button>' +
+        '<span class="n">' + n + '</span>' +
+        '<button class="btn st" data-st="' + k + kind + '+"' + (canUp ? '' : ' disabled') + '>+</button></div>';
+    }
+    function draw() {
+      var html = '<h3>Раздача ' + (s.hands.length + 1) + '</h3>' +
+        '<h4 class="hd">Кто играл (назначил козырь)</h4>' + segHTML('hD', h.decl, s.names.map(function (n, k) { return [k, esc(n)]; }));
+      for (i = 0; i < S; i++) {
+        html += '<div class="shside"><div class="shrow"><span class="lb nm">' + esc(s.names[i]) + '</span>' +
+          '<input class="fld shpts" id="hC' + i + '" inputmode="numeric" pattern="[0-9]*" placeholder="очки" value="' + h.cards[i] + '"></div>' +
+          stepper(i, 'T', 'Терц <span class="dim">+20</span>', h.terz[i]) +
+          stepper(i, 'P', 'Полтина <span class="dim">+50</span>', h.polt[i]) +
+          '<div class="shtog"><button class="btn' + (h.lyzhi[i] ? ' on' : '') + '" data-tg="' + i + 'L">Лыжи −100</button>' +
+          '<button class="btn' + (h.shtraf[i] ? ' on' : '') + '" data-tg="' + i + 'S">Штраф −100</button></div></div>';
+      }
+      html += '<div class="hint">Очки картами — с последом' + (auto ? '; вчетвером на двоих 162, второе число впишется само' : '') +
+        '. Комбинации отмечайте только у той стороны, что их записала.</div>' +
+        '<h4 class="hd">Белла</h4>' + segHTML('hB', h.bella, [[-1, 'Не было']].concat(s.names.map(function (n, k) { return [k, esc(n)]; }))) +
+        '<div class="calc" id="hPrev">' + preview() + '</div>' +
+        '<div class="row shbtns"><button class="btn wide" data-r="0">Отмена</button><button class="btn pri wide" data-r="1">Записать</button></div>';
+      // окно перерисовывается на каждое нажатие — на телефоне не прыгаем наверх
+      var was = document.querySelector('#modal.on .dlg'), top = was ? was.scrollTop : 0;
+      UI.modal(html, function (m) {
+        var dl = m.querySelector('.dlg'); if (dl) dl.scrollTop = top;
+        m.oninput = function (e) {
+          var f = e.target; if (!f.id || f.id.indexOf('hC') !== 0) return;
+          var k = +f.id.slice(2); h.cards[k] = f.value.replace(/[^0-9]/g, '');
+          if (auto && h.cards[k] !== '') { var o = 1 - k; h.cards[o] = String(Math.max(0, 162 - (+h.cards[k]))); m.querySelector('#hC' + o).value = h.cards[o]; }
+          m.querySelector('#hPrev').innerHTML = preview();
+        };
+        m.onclick = function (e) {
+          var st = e.target.closest('[data-st]');
+          if (st) { var c = st.dataset.st; step(+c[0], c[1], c[2] === '+' ? 1 : -1); return draw(); }
+          var tg = e.target.closest('[data-tg]');
+          if (tg) {
+            var k2 = +tg.dataset.tg[0];
+            if (tg.dataset.tg[1] === 'L') { h.lyzhi[k2] = !h.lyzhi[k2]; if (h.lyzhi[k2]) h.cards[k2] = '0'; }
+            else h.shtraf[k2] = !h.shtraf[k2];
+            return draw();
+          }
+          var sg = e.target.closest('.seg button');
+          if (sg) {
+            var id = sg.parentNode.id, v = +sg.dataset.v;
+            if (id === 'hD') h.decl = v;
+            else if (id === 'hB') h.bella = v;
+            return draw();
+          }
+          var r = e.target.closest('[data-r]'); if (!r) return;
+          if (r.dataset.r === '0') return UI.closeModal();
+          if (h.cards.some(function (x, k) { return x === '' && !h.lyzhi[k]; })) return UI.toast('Впишите очки картами у каждой стороны.');
+          h.cards = h.cards.map(function (x) { return +x || 0; });
+          s.hands.push(h); shPut(s); UI.closeModal(); done();
+        };
+      }, { wide: true });
+    }
+    draw();
+  }
+
+  /* ============================================================
      ЭКРАН 1. Главное меню
      ============================================================ */
   function scrMain() {
@@ -14723,6 +15210,7 @@ var Boot = (function () {
       '<button class="btn' + (sv ? '' : ' pri') + '" data-m="solo">Играть одному</button>' +
       '<button class="btn" data-m="host">Играть по сети</button>' +
       '<button class="btn" data-m="join">Присоединиться к игре</button>' +
+      '<button class="btn" data-m="sheets">Записать партию</button>' +
       '<button class="btn" data-m="profile">Профиль</button>' +
       '<button class="btn" data-m="rules">Правила</button>' +
       '</div>' +
@@ -14745,6 +15233,7 @@ var Boot = (function () {
         if (v === 'solo') return go(scrSolo);
         if (v === 'host') return go(scrHost);
         if (v === 'join') return go(scrJoin);
+        if (v === 'sheets') return go(scrSheets);
         if (v === 'profile') return go(scrProfile);
         if (v === 'rules') return dlgRules();
         if (v === 'rehost') return resumeHost(Net.savedHost());
