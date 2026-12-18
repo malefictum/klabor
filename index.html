@@ -5087,7 +5087,20 @@ var Engine = (function () {
 
       // напару не спорят: за сторону говорит её старшая комбинация
       if (this.o.pairs && this.sideOf(p) === this.sideOf(lead)) {
-        if (K.cmpCombo(mine, his) > 0) q.lead = p;
+        if (K.cmpCombo(mine, his) > 0) {
+          q.lead = p;
+          /* Спор «ровно» с соперником уже был объявлен — но теперь за нашу
+             сторону говорит старшая комбинация напарника, и спор решается
+             ЕЮ (18.12.2026, раздача Ника: у Эстер 7-8-9, у Толика 7-8-9 —
+             «ровно, за послед»; а у её напарника Д-В-10 старше, и терцы
+             должны были записаться команде без спора). */
+          if (q.tie) {
+            var opp = (this.sideOf(q.tie[0]) === this.sideOf(p)) ? q.tie[1] : q.tie[0];
+            var vs = K.cmpCombo(mine, this.combos[opp][0]);
+            if (vs > 0) { q.tie = null; this.liveSay(p, 'beat', this.growWord(mine)); }
+            else if (vs === 0) q.tie = [p, opp];
+          }
+        }
         q.i++; q.step = 'cmp'; continue;
       }
 
@@ -5163,8 +5176,15 @@ var Engine = (function () {
       var cmp = K.cmpCombo(mine, self.combos[best][0]);
       // напару спорить не с кем: за сторону говорит её старшая комбинация
       if (self.o.pairs && self.sideOf(p) === self.sideOf(best)) {
-        // за сторону говорит старшая: спор с соперником переезжает на неё
-        if (cmp > 0) { best = p; if (tie) tie = [p, tie[1]]; }
+        // за сторону говорит старшая: спор с соперником переезжает на неё и решается ею
+        if (cmp > 0) {
+          best = p;
+          if (tie) {
+            var opp2 = (self.sideOf(tie[0]) === self.sideOf(p)) ? tie[1] : tie[0];
+            var vs2 = K.cmpCombo(mine, self.combos[opp2][0]);
+            tie = vs2 > 0 ? null : (vs2 === 0 ? [p, opp2] : tie);
+          }
+        }
         return;
       }
       if (cmp > 0) { best = p; tie = null; }
@@ -12757,7 +12777,7 @@ var Boot = (function () {
     cfgV: 0                      // номер настроек: поднимается, когда меняем значение по умолчанию
   };
   var game = null, brains = [];
-  var BUILD = '18.12 10:08';        // подставляет build.py — чтобы было видно, какая версия открыта
+  var BUILD = '18.12 10:43';        // подставляет build.py — чтобы было видно, какая версия открыта
 
   function load() {
     try {
