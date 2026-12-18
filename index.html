@@ -981,6 +981,21 @@ var K = (function () {
     return d;
   }
 
+  /* Криптографический генератор для тасовки (18.12.2026, Ник: «а ну давай»).
+     Math.random в браузерах — xorshift128+: равномерный, но не
+     криптографический — по его сырым числам можно предсказать следующие.
+     crypto.getRandomValues берёт энтропию системы. Здесь 53 бита:
+     столько точности у числа JS, деление даёт 0 <= x < 1, как у Math.random.
+     Нет crypto (очень старый движок) — честно откатываемся на Math.random.
+     Боты, тесты и замеры по-прежнему подают своё зерно (opts.rnd). */
+  function cryptoRnd() {
+    var c = (typeof crypto !== 'undefined' && crypto && crypto.getRandomValues) ? crypto : null;
+    if (!c) return Math.random();
+    var b = new Uint32Array(2);
+    c.getRandomValues(b);
+    return (b[0] * 2097152 + (b[1] >>> 11)) / 9007199254740992;
+  }
+
   function shuffle(a, rnd) {
     rnd = rnd || Math.random;
     for (var i = a.length - 1; i > 0; i--) {
@@ -1247,7 +1262,7 @@ var K = (function () {
     RANK_RU: RANK_RU, RANK_WORD: RANK_WORD, RANK_FROM: RANK_FROM, SEQ: SEQ,
     ORD_PLAIN: ORD_PLAIN, ORD_TRUMP: ORD_TRUMP, VAL_PLAIN: VAL_PLAIN, VAL_TRUMP: VAL_TRUMP,
     TERZ: TERZ, POLT: POLT, BELLA: BELLA, POSLED: POSLED, SHTRAF: SHTRAF,
-    id: id, parse: parse, name: name, isRed: isRed, deck: deck, shuffle: shuffle,
+    id: id, parse: parse, name: name, isRed: isRed, deck: deck, shuffle: shuffle, cryptoRnd: cryptoRnd,
     ord: ord, val: val, trickWinner: trickWinner, trickPoints: trickPoints, legalMoves: legalMoves,
     findCombos: findCombos, cmpCombo: cmpCombo, comboSum: comboSum, comboLabel: comboLabel,
     hasBella: hasBella, hasKlabor: hasKlabor, handPointsPlain: handPointsPlain, countSevens: countSevens,
@@ -4555,7 +4570,7 @@ var Engine = (function () {
     this.N = this.o.players;
     this.names = (opts && opts.names) || ['Вы', 'Бот 1', 'Бот 2', 'Бот 3'].slice(0, this.N);
     this.human = (opts && 'human' in opts) ? opts.human : 0;   // -1 — все боты
-    this.rnd = (opts && opts.rnd) || Math.random;
+    this.rnd = (opts && opts.rnd) || K.cryptoRnd || Math.random;   // тасовка — криптогенератор (p2_core)
     this.sex = (opts && opts.sex) || [];
     this.score = []; this.beits = [];
     for (var i = 0; i < this.N; i++) { this.score.push(0); this.beits.push(0); }
@@ -5780,7 +5795,7 @@ var Engine = (function () {
   function restore(d) {
     var g = new Game({ players: (d.o && d.o.players) || 3 });
     for (var k in d) if (Object.prototype.hasOwnProperty.call(d, k)) g[k] = d[k];
-    g.rnd = Math.random;
+    g.rnd = K.cryptoRnd || Math.random;
     g.ev = [];
     return g;
   }
@@ -5842,7 +5857,12 @@ var Bots = (function () {
      партия остаётся той же, что была.
 
      MONSTER_P — доля монструозных столов. Крутить здесь. */
-  var MONSTER_P = 0.20, MONSTER_LVL = 3;
+  /* 18.12.2026, Ник: «монстров я просил отключить». Доля столов — 0:
+     ни один стол не решается монструозным, никто не подглядывает,
+     якорь 4 в рейтинге не применяется (isMonster/monsterRoll всегда false).
+     Код оставлен: вернуть — поставить долю обратно (было 0.20).
+     setMonsterP — только для контроля в t_monstry.js. */
+  var MONSTER_P = 0, MONSTER_LVL = 3;
   var tables = typeof WeakMap === 'function' ? new WeakMap() : null;
   var whole = true;                    // пара целиком; false — только для контроля в t_monstry.js
 
@@ -7609,7 +7629,7 @@ var Bots = (function () {
   // только для замеров: поменять настройки по умолчанию всем ботам разом
   function setDef(o) { for (var k in o) DEF[k] = o[k]; }
   return { Brain: Brain, keepBella: keepBella, setDef: setDef, MONSTER_P: MONSTER_P, monsterRoll: monsterRoll, seatTable: seatTable, isMonster: isMonster,
-    monsterWhole: function (v) { whole = v !== false; }, setBellaP: setBellaP, keepManella: keepManella, suitStrength: suitStrength, handValue: handValue,
+    monsterWhole: function (v) { whole = v !== false; }, setMonsterP: function (v) { MONSTER_P = +v || 0; }, setBellaP: setBellaP, keepManella: keepManella, suitStrength: suitStrength, handValue: handValue,
     bidFeats: bidFeats, bidRow: bidRow, bidP: bidP, BIDP: BIDP, BIDQ: BIDQ };
 })();
 if (typeof module !== 'undefined') module.exports = Bots;
@@ -7832,14 +7852,26 @@ var Net = (function () {
   }
 
   /* ---------- состояние для рассылки ---------- */
-  function pubState(g) {
+  /* Белла: кто держит даму и короля козыря, движок знает сразу после
+     прикупа (`bella.holder`). Пока беллу не объявили, это чужая тайна —
+     гость, открыв инструменты браузера, видел бы, у кого обе карты.
+     Отдаём владельца только ему самому (ему нужно для кнопки «Белла») и
+     всем после объявления. 18.12.2026, Ник: «не сможет ли игрок открыв
+     код партии увидеть карты?». Проверяет t_skrytost.js. */
+  function hideBella(b, seat) {
+    if (!b || b.announced || b.holder < 0 || b.holder === seat) return b;
+    var c = {}; for (var k in b) c[k] = b[k];
+    c.holder = -1;
+    return c;
+  }
+  function pubState(g, seat) {
     return {
       N: g.N, names: g.names, score: g.score, beits: g.beits,
       dealer: g.dealer, declarer: g.declarer, trump: g.trump,
       upCard: g.upCard || null, freza: g.freza || null,
       cur: g.cur || [], taken: g.taken || [], pts: g.pts || [],
       handNo: g.handNo, comboWinner: g.comboWinner, comboPts: g.comboPts,
-      bella: g.bella, over: g.over, winner: g.winner,
+      bella: hideBella(g.bella, seat), over: g.over, winner: g.winner,
       round: g.round, roundWins: g.roundWins, finalLeft: g.finalLeft, obyazSide: g.obyazSide,
       counts: (g.hands || []).map(function (h) { return h.length; }),
       lastTrickBy: g.lastTrickBy, result: g.result || null,
@@ -7959,7 +7991,7 @@ var Net = (function () {
       if (!c || !c.conn) continue;
       var evs = g.ev.slice(c.sent || 0);
       c.sent = g.ev.length;
-      send(c.conn, { t: 'sync', pub: pubState(g), priv: privState(g, c.seat), ev: evs });
+      send(c.conn, { t: 'sync', pub: pubState(g, c.seat), priv: privState(g, c.seat), ev: evs });
     }
   }
 
@@ -8909,7 +8941,8 @@ var Net = (function () {
     hostGone: function () { return !!S.lost && (S.hostMiss || 0) >= 3; },
     chat: chat, sheetOut: sheetOut,
     loadPeer: loadPeer, PREFIX: PREFIX, send: send,
-    names: names, lobbyPush: lobbyPush, swapSeats: swapSeats, kick: kick, lobbyList: function () { return S.lobby || []; }, NetGame: NetGame, rndKey: rndKey, LS: LS
+    names: names, lobbyPush: lobbyPush, swapSeats: swapSeats, kick: kick, lobbyList: function () { return S.lobby || []; }, NetGame: NetGame, rndKey: rndKey, LS: LS,
+    pubState: pubState, privState: privState
   };
 })();
 
@@ -12777,7 +12810,7 @@ var Boot = (function () {
     cfgV: 0                      // номер настроек: поднимается, когда меняем значение по умолчанию
   };
   var game = null, brains = [];
-  var BUILD = '18.12 10:43';        // подставляет build.py — чтобы было видно, какая версия открыта
+  var BUILD = '18.12 11:10';        // подставляет build.py — чтобы было видно, какая версия открыта
 
   function load() {
     try {
