@@ -5801,7 +5801,8 @@ var Bots = (function () {
     // пороги торга в очках: [первый круг, второй круг, второй круг последним].
     // Подобраны сваркой вариантов друг против друга на одинаковых сдачах.
     bidQ: null,             // пороги вероятности для торга; по умолчанию из BIDQ
-    bidUp: true,            // вчетвером: открытая карта уходит сдающему + место в круге (10.12.2026, +13.0 ± 5.4 на сдачу, партии 57% ± 3)
+    bidUp: true,
+    endObyaz: 0.97,         // соперник на обязе у финиша (≤80 до порога) — не выручаем его своей игрой (18.12.2026)            // вчетвером: открытая карта уходит сдающему + место в круге (10.12.2026, +13.0 ± 5.4 на сдачу, партии 57% ± 3)
     passW: null,            // вес чужих пасов в оценке; 0 — не учитывать вовсе
     peek: false             // «монстр»: видит карты напарника (только напару)
   };
@@ -5877,6 +5878,7 @@ var Bots = (function () {
     }
     this.tookTrump = -1;
     this.sigAce = []; this.sigNoAce = [];   // сигналы напарника сбросом (readSig)
+    this.mateCombo = {};                    // масти, в которых напарник показал терц/полтину
     for (i = 0; i < g.N; i++) { this.sigAce.push({}); this.sigNoAce.push(false); }
     this.comboHint = {};            // p -> {kind, top} по заявке
     this.plan = null;               // тактика на раздачу
@@ -5932,6 +5934,7 @@ var Bots = (function () {
       // Терц 10-9-8 у играющего означает, что валета у него нет.
       (ev.list || []).forEach(function (co) {
         var owner = co.owner != null ? co.owner : ev.p, top = -1, bot = 99, suit = null;
+        if (g.o && g.o.pairs && g.N === 4 && owner === (self.me + 2) % 4 && co.cards && co.cards[0]) self.mateCombo[co.cards[0].s] = true;
         (co.cards || []).forEach(function (cc) {
           if (!self.seen[K.id(cc)]) self.known[owner][K.id(cc)] = true;
           suit = cc.s;
@@ -6201,6 +6204,24 @@ var Bots = (function () {
     if (this.lvl >= 3 && !this.opt.noSolve) c2 = this.solve(ok);
     if (!c2 && this.lvl >= 3 && !this.opt.noMC) c2 = this.mc(ok);
     return c2 || ok[0];
+  };
+
+  /* Методичка (опция `mateCombo`, 18.12.2026): не сносить карты из масти,
+     которую напарник показал терцем или полтиной, — это его масть, ею он
+     будет брать. Срабатывает только на сносе (масти хода нет, козырем не
+     бьём) и только если есть другой снос. */
+  Brain.prototype.comboGuard = function (card, legal) {
+    var g = this.g, t = g.trump, mc = this.mateCombo;
+    if (!this.opt.mateCombo || !mc || !t || !card || !g.cur.length) return card;
+    var lead = g.cur[0].c.s;
+    if (card.s === lead || card.s === t || !mc[card.s]) return card;
+    var alt = legal.filter(function (c) { return c.s !== lead && c.s !== t && !mc[c.s]; });
+    if (!alt.length) return card;
+    if (alt.length === 1) return alt[0];
+    var c2 = null;
+    if (!this.opt.noSolve) c2 = this.solve(alt);
+    if (!c2 && !this.opt.noMC) c2 = this.mc(alt);
+    return c2 || alt[0];
   };
 
   Brain.prototype.dealOnce = function (rnd) {
@@ -7010,6 +7031,20 @@ var Bots = (function () {
     /* Торг по счёту партии (книга, опция `bidScore`): запас 300+ — играть
        смелее («не пущу зіграти»), два своих бейта — осторожнее, оба у
        финиша (800+) — рисковать. */
+    /* Соперник на обязе у финиша (опция `endObyaz`, 18.12.2026; жалоба
+       игроков и методичка: «конец партии, соперник у порога и на обязе — пас
+       даже с полтинником»). Сдаёт соперник, обяз включён, ему до порога
+       осталось немного: если мы заберём игру, он всё равно запишет свои очки
+       и выйдет; если спасуем — он обязан играть сам, с риском бейта. Поэтому
+       берём только почти наверняка (Q не ниже endObyaz).
+       Замер партиями (mbench, KL_START): соперникам до порога ~50 — партий,
+       которые решило правило, 80 выиграно против 39 (2967 пар); до порога
+       ~100 — 8 против 9, ничего не даёт. Поэтому окно — 80 очков. */
+    if (this.opt.endObyaz && g.o.obyaz && g.o.pairs && g.sideScore && g.dealer != null && !this.isMate(g.dealer) && g.dealer !== this.me) {
+      var ds = this.sideOf(g.dealer), dScore = g.sideScore(ds), myS = g.sideScore(this.sideOf(this.me));
+      if (g.o.target - dScore <= (this.opt.endObyazGap || 80) && dScore > myS)
+        Q = Q.map(function (x) { return Math.max(x, self.opt.endObyaz); });
+    }
     if (this.opt.bidScore && g.sideScore && g.o.pairs) {
       var ms = this.sideOf(this.me), us = g.sideScore(ms), th = g.sideScore(1 - ms), dq = 0;
       if (us - th >= 300) dq -= 0.05;
@@ -7027,7 +7062,21 @@ var Bots = (function () {
       var pp = P(s2);
       if (pp > bp) { bp = pp; best = s2; }
     });
-    if (!pend.opts.pass) return { suit: best };   // обяз: пасовать нельзя, берём лучшее из плохого
+    if (!pend.opts.pass) {                         // обяз: пасовать нельзя, берём лучшее из плохого
+      /* Методичка (опция `obyazAce`, 18.12.2026): на обязе не брать масть,
+         где у тебя туз, — козырный туз третий после валета и манэллы, по силе
+         как простой король, а некозырным он берёт взятку. Если есть масть без
+         туза, почти не хуже (в пределах obyazAce по вероятности), берём её. */
+      if (this.opt.obyazAce) {
+        var hasA = function (s3) { return h.some(function (c) { return c.s === s3 && c.r === 'A'; }); };
+        if (hasA(best)) {
+          var alt = null, ap = -1;
+          pend.opts.name.forEach(function (s2) { if (!hasA(s2)) { var pp = P(s2); if (pp > ap) { ap = pp; alt = s2; } } });
+          if (alt && ap >= bp - this.opt.obyazAce) return { suit: alt };
+        }
+      }
+      return { suit: best };
+    }
     return bp >= (last ? Q[2] : Q[1]) ? { suit: best } : { pass: true };
   };
 
@@ -7191,6 +7240,7 @@ var Bots = (function () {
       if (!card) card = (g.cur.length === 0) ? this.lead(legal) : this.follow(legal);
       card = this.manellaGuard(card, legal);
       if (this.lvl >= 3) card = this.sigGuard(card, legal);
+      if (this.lvl >= 3) card = this.comboGuard(card, legal);
       if (this.lvl >= 3) card = this.bellaGuard(card, legal);
     }
     var bella = false;
@@ -12707,7 +12757,7 @@ var Boot = (function () {
     cfgV: 0                      // номер настроек: поднимается, когда меняем значение по умолчанию
   };
   var game = null, brains = [];
-  var BUILD = '11.12 11:46';        // подставляет build.py — чтобы было видно, какая версия открыта
+  var BUILD = '18.12 10:08';        // подставляет build.py — чтобы было видно, какая версия открыта
 
   function load() {
     try {
